@@ -124,3 +124,16 @@ async def test_requests_without_the_secret_are_refused():
     body = json.dumps(message(1, ADMIN, "/start")).encode()
     assert await serve(settings(webhook_secret="s3cret-s3cret-s3cret"), "wrong", body) == 403
     assert await serve(settings(), "", body) == 403  # no secret set: refuse everything
+
+
+async def test_a_network_error_after_saving_does_not_fail_the_request():
+    """Telegram would send the update again and the user would get the reply twice."""
+    store = MemoryStore({"users.json": users_file(**{str(STRANGER): "Dana"})})
+    tg = FakeTelegram()
+
+    async def broken(*args):
+        raise ConnectionError("network down")
+
+    tg.send_message = broken
+    await handle(settings(), message(1, STRANGER, "טיבי"), store, tg, None)  # doesn't raise
+    assert store.writes == ["users.json"]

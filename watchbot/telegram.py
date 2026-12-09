@@ -1,5 +1,6 @@
 """A small Telegram Bot API client: just the calls watchbot needs."""
 
+import asyncio
 import logging
 from typing import Any
 
@@ -26,7 +27,17 @@ class Telegram:
 
     async def _call(self, method: str, **params: Any) -> Any:
         params = {k: v for k, v in params.items() if v is not None}
-        resp = await self._http.post(f"{API}/bot{self._token}/{method}", json=params)
+        url = f"{API}/bot{self._token}/{method}"
+        try:
+            try:
+                resp = await self._http.post(url, json=params)
+            except httpx.ConnectError:
+                # The connection failed before the request was sent: safe to try once more.
+                await asyncio.sleep(1)
+                resp = await self._http.post(url, json=params)
+        except httpx.HTTPError as exc:
+            # Only the type: some httpx messages contain the URL, and the URL has the token.
+            raise TelegramError(f"{method}: {type(exc).__name__}") from None
         try:
             data = resp.json()
         except ValueError:

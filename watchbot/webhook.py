@@ -92,8 +92,12 @@ class Outbox:
         self.calls.append(("edit_message_text", args, kwargs))
 
     async def send(self, tg: Telegram) -> None:
+        """Send everything. Never raises: the change is already saved, and an error would make
+        Telegram send the update again, which would send these replies twice."""
         for method, args, kwargs in self.calls:
             try:
                 await getattr(tg, method)(*args, **kwargs)
             except TelegramError as exc:  # e.g. a user blocked the bot: still send the rest
                 log.warning("could not send a %s: %s", method, exc)
+            except Exception:
+                log.exception("could not send a %s", method)
