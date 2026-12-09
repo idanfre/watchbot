@@ -15,16 +15,12 @@ class FakeTelegram:
     """Records what the bot would send, instead of calling Telegram."""
 
     def __init__(self) -> None:
-        self.updates: list[dict] = []
         self.sent: list[tuple[int, str, object]] = []
         self.answered: list[tuple[str, str | None]] = []
         self.edited: list[tuple[int, int, str]] = []
         self.blocked: set[int] = set()  # chat ids that raise on send
         self.menus: dict[int | None, list[tuple[str, str]]] = {}  # chat id (None = all) -> menu
         self.dry_run = False
-
-    async def get_updates(self, offset: int) -> list[dict]:
-        return [u for u in self.updates if u["update_id"] >= offset]
 
     async def send_message(self, chat_id, text, buttons=None) -> None:
         if chat_id in self.blocked:

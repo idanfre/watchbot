@@ -35,10 +35,13 @@ class Telegram:
             raise TelegramError(f"{method}: {data.get('description', resp.status_code)}")
         return data["result"]
 
-    async def get_updates(self, offset: int) -> list[dict]:
-        # timeout=0: return immediately. We're a short-lived job, not a long-poller.
-        return await self._call(
-            "getUpdates", offset=offset, timeout=0, allowed_updates=["message", "callback_query"]
+    async def set_webhook(self, url: str, secret: str) -> None:
+        """Make Telegram POST each message to `url`, with `secret` in a header."""
+        await self._call(
+            "setWebhook",
+            url=url,
+            secret_token=secret,
+            allowed_updates=["message", "callback_query"],
         )
 
     async def send_message(self, chat_id: int, text: str, buttons: Buttons | None = None) -> None:

@@ -1,4 +1,4 @@
-from watchbot.commands import process_updates, sync_menus
+from watchbot.commands import handle_update, sync_menus
 from watchbot.state import User
 from watchbot.watchers.base import Reply
 
@@ -9,8 +9,8 @@ STRANGER = 42
 
 
 async def run(ctx, *updates):
-    ctx.tg.updates = list(updates)
-    await process_updates(ctx)
+    for update in updates:
+        await handle_update(ctx, update)
 
 
 async def test_stranger_start_asks_admin_for_approval(ctx):
@@ -23,7 +23,6 @@ async def test_stranger_start_asks_admin_for_approval(ctx):
     assert admin_msg[2] == [
         [("✅ Approve", f"approve:{STRANGER}"), ("❌ Deny", f"deny:{STRANGER}")]
     ]
-    assert ctx.state.tg_offset == 2
 
 
 async def test_repeated_start_does_not_spam_admin(ctx):

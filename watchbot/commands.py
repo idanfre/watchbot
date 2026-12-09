@@ -1,4 +1,4 @@
-"""Handle the Telegram messages and button presses that arrived since the last run."""
+"""Handle a Telegram message or button press (the webhook calls handle_update)."""
 
 import html
 import json
@@ -15,20 +15,11 @@ log = logging.getLogger(__name__)
 Handler = Callable[[Context, int, list[str]], Awaitable[None]]
 
 
-async def process_updates(ctx: Context) -> None:
-    while True:
-        updates = await ctx.tg.get_updates(ctx.state.tg_offset)
-        for update in updates:
-            ctx.state.tg_offset = update["update_id"] + 1
-            try:
-                if msg := update.get("message"):
-                    await on_message(ctx, msg)
-                elif cb := update.get("callback_query"):
-                    await on_callback(ctx, cb)
-            except Exception:
-                log.exception("failed to handle update %s", update["update_id"])
-        if len(updates) < 100:  # Telegram returns at most 100 updates per call
-            break
+async def handle_update(ctx: Context, update: dict) -> None:
+    if msg := update.get("message"):
+        await on_message(ctx, msg)
+    elif cb := update.get("callback_query"):
+        await on_callback(ctx, cb)
 
 
 async def on_message(ctx: Context, msg: dict) -> None:
@@ -65,9 +56,7 @@ async def on_stranger(ctx: Context, uid: int, name: str, cmd: str) -> None:
         return
     ctx.state.pending[uid] = name
     await ctx.tg.send_message(
-        uid,
-        "👋 I asked the admin for access. I'll message you here once you're approved.\n\n"
-        + SLOW_NOTE,
+        uid, "👋 I asked the admin for access. I'll message you here once you're approved."
     )
     await ctx.notify_admins(
         f"🙋 <b>{html.escape(name)}</b> (<code>{uid}</code>) wants access.",
@@ -212,8 +201,6 @@ ADMIN_COMMANDS: dict[str, Handler] = {
 
 # ---- helpers --------------------------------------------------------------------------------
 
-SLOW_NOTE = "⏱ I read messages every ~10 minutes, so my replies can take a few minutes."
-
 
 def help_text(ctx: Context, uid: int) -> str:
     if not ctx.watchers:
@@ -222,7 +209,7 @@ def help_text(ctx: Context, uid: int) -> str:
     commands = "\n".join(
         f"/{name} - {html.escape(desc)}" for name, desc in menu(ctx, ctx.is_admin(uid))
     )
-    return "\n\n".join([*intros, "<b>Commands</b>\n" + commands, SLOW_NOTE])
+    return "\n\n".join([*intros, "<b>Commands</b>\n" + commands])
 
 
 def menu(ctx: Context, admin: bool) -> list[tuple[str, str]]:
