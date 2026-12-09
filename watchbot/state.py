@@ -28,6 +28,10 @@ class State(BaseModel):
     watchers: dict[str, WatcherStatus] = Field(default_factory=dict)
     # watcher name -> "<user id>:<item key>" -> when it was sent
     seen: dict[str, dict[str, datetime]] = Field(default_factory=dict)
+    # watcher name -> the names users can pick from, as of its last successful fetch
+    catalogs: dict[str, list[str]] = Field(default_factory=dict)
+    # the "/" menus last sent to Telegram, so they're only re-sent when they change
+    bot_commands: str = ""
 
     def subscribers(self, watcher: str) -> dict[int, dict]:
         return {uid: subs[watcher] for uid, subs in self.subscriptions.items() if watcher in subs}

@@ -7,7 +7,7 @@ import pytest
 
 from watchbot.config import Settings
 from watchbot.runner import run_watchers
-from watchbot.watchers.spareeat import SpareEatError, SpareEatWatcher, login, parse
+from watchbot.watchers.spareeat import SpareEatError, SpareEatWatcher, login, parse, short_id
 
 from .conftest import ADMIN
 
@@ -65,24 +65,73 @@ def test_matches_favourites_in_hebrew_or_english():
     assert not w.matches(tibi, {"stores": []})  # no favourites = no alerts
 
 
+CATALOG = ["Meron Bakery - Carmel Center", "קונדיטורית טיבי", "מאפיית מירון - מרכז הכרמל"]
+
+
 def test_command_add_remove_list():
     w = watcher()
-    filters, reply = w.command({}, ["add", "טיבי"])
-    assert filters == {"stores": ["טיבי"]} and "Added" in reply
-    filters, _ = w.command(filters, ["add", "טיבי"])  # no duplicates
-    filters, _ = w.command(filters, ["add", "Cafe", "Lu"])  # multi-word names
+    filters, reply = w.command({}, ["add", "טיבי"], [])
+    assert filters == {"stores": ["טיבי"]} and "Added" in reply.text
+    assert reply.buttons == [[("❌ טיבי", f"spareeat:rm:{short_id('טיבי')}")]]
+    filters, _ = w.command(filters, ["add", "טיבי"], [])  # no duplicates
+    filters, _ = w.command(filters, ["add", "Cafe", "Lu"], [])  # multi-word names
     assert filters == {"stores": ["טיבי", "Cafe Lu"]}
-    filters, reply = w.command(filters, ["remove", "cafe lu"])
-    assert filters == {"stores": ["טיבי"]} and "Removed" in reply
-    filters, reply = w.command(filters, [])
-    assert "טיבי" in reply
-    filters, reply = w.command(filters, ["remove", "טיבי"])
-    assert filters == {"stores": []} and "no alerts" in reply
+    filters, reply = w.command(filters, ["remove", "cafe lu"], [])
+    assert filters == {"stores": ["טיבי"]} and "Removed" in reply.text
+    filters, reply = w.command(filters, [], [])
+    assert "טיבי" in reply.text
+    filters, reply = w.command(filters, ["remove", "טיבי"], [])
+    assert filters == {"stores": []} and "no alerts" in reply.text and reply.buttons is None
 
 
 def test_command_without_add_keyword_adds():
-    filters, reply = watcher().command({}, ["מאפיית", "מירון"])
-    assert filters == {"stores": ["מאפיית מירון"]} and "Added" in reply
+    filters, reply = watcher().command({}, ["מאפיית", "מירון"], [])
+    assert filters == {"stores": ["מאפיית מירון"]} and "Added" in reply.text
+
+
+def test_known_store_has_no_warning():
+    _, reply = watcher().command({}, ["טיבי"], CATALOG)
+    assert "⚠️" not in reply.text
+
+
+def test_typo_warns_and_suggests_a_fix():
+    w = watcher()
+    filters, reply = w.command({}, ["טיבו"], CATALOG)
+    assert filters == {"stores": ["טיבו"]}  # kept: the store may just be missing right now
+    assert "don't see a store called <b>טיבו</b>" in reply.text and "Did you mean" in reply.text
+    fix_label, fix_data = reply.buttons[0][0]
+    assert fix_label == "✏️ קונדיטורית טיבי"
+    assert len(fix_data.encode()) <= 64  # Telegram's limit
+
+    filters, reply = w.button(filters, fix_data.removeprefix("spareeat:"), CATALOG)
+    assert filters == {"stores": ["קונדיטורית טיבי"]} and "Changed" in reply.text
+
+
+def test_typo_with_nothing_close_still_warns():
+    _, reply = watcher().command({}, ["zzzz"], CATALOG)
+    assert "don't see" in reply.text and "Did you mean" not in reply.text
+
+
+def test_remove_button():
+    w = watcher()
+    filters, reply = w.command({"stores": ["טיבי", "מירון"]}, [], [])
+    remove_meron = reply.buttons[1][0][1].removeprefix("spareeat:")
+    filters, reply = w.button(filters, remove_meron, [])
+    assert filters == {"stores": ["טיבי"]} and "Removed <b>מירון</b>" in reply.text
+
+    filters, reply = w.button(filters, remove_meron, [])  # pressed again: nothing to do
+    assert filters == {"stores": ["טיבי"]}
+
+
+async def test_fetch_saves_the_catalog(ctx):
+    ctx.watchers = {"spareeat": watcher()}
+    ctx.state.subscriptions = {ADMIN: {"spareeat": {"stores": ["טיבי"]}}}
+    async with fake_api() as http:
+        ctx.http = http
+        await run_watchers(ctx)
+    catalog = ctx.state.catalogs["spareeat"]
+    assert "קונדיטורית טיבי" in catalog and "Tibi Conditory" in catalog  # sold out, still listed
+    assert "Patio" in catalog
 
 
 async def test_fetch_logs_in_and_sends_token():
@@ -128,7 +177,7 @@ async def test_alert_when_favourite_gets_a_basket(ctx):
 
 def test_punctuation_around_names_is_ignored():
     w = watcher()
-    filters, _ = w.command({}, ["טיבי."])
+    filters, _ = w.command({}, ["טיבי."], [])
     assert filters == {"stores": ["טיבי"]}
     tibi = parse(with_tibi_basket())[0]
     assert w.matches(tibi, {"stores": ["טיבי."]})  # names saved before this fix still match

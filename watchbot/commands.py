@@ -1,11 +1,13 @@
 """Handle the Telegram messages and button presses that arrived since the last run."""
 
 import html
+import json
 import logging
 from collections.abc import Awaitable, Callable
 
 from .context import Context
 from .state import User
+from .telegram import TelegramError
 from .watchers.base import Watcher
 
 log = logging.getLogger(__name__)
@@ -47,6 +49,9 @@ async def on_message(ctx: Context, msg: dict) -> None:
     if watcher := ctx.watchers.get(cmd.removeprefix("/")):
         await cmd_watcher(ctx, uid, watcher, args)
         return
+    if parts and not cmd.startswith("/") and (watcher := text_watcher(ctx)):
+        await cmd_watcher(ctx, uid, watcher, parts)  # a plain message, e.g. a store name
+        return
     handler = USER_COMMANDS.get(cmd) or ADMIN_COMMANDS.get(cmd) or cmd_help
     await handler(ctx, uid, args)
 
@@ -60,7 +65,9 @@ async def on_stranger(ctx: Context, uid: int, name: str, cmd: str) -> None:
         return
     ctx.state.pending[uid] = name
     await ctx.tg.send_message(
-        uid, "👋 I asked the admin for access. I'll message you once approved."
+        uid,
+        "👋 I asked the admin for access. I'll message you here once you're approved.\n\n"
+        + SLOW_NOTE,
     )
     await ctx.notify_admins(
         f"🙋 <b>{html.escape(name)}</b> (<code>{uid}</code>) wants access.",
@@ -69,11 +76,32 @@ async def on_stranger(ctx: Context, uid: int, name: str, cmd: str) -> None:
 
 
 async def on_callback(ctx: Context, cb: dict) -> None:
-    admin = cb["from"]["id"]
-    if not ctx.is_admin(admin):
+    prefix, _, rest = cb.get("data", "").partition(":")
+    if prefix in ("approve", "deny"):
+        await on_approval(ctx, cb, prefix, rest)
+        return
+
+    uid = cb["from"]["id"]
+    watcher = ctx.watchers.get(prefix)
+    if watcher is None or not ctx.is_allowed(uid):
+        await ctx.tg.answer_callback(cb["id"], "This button doesn't work anymore")
+        return
+    subs = ctx.state.subscriptions.setdefault(uid, {})
+    filters, reply = watcher.button(
+        dict(subs.get(watcher.name, {})), rest, ctx.state.catalogs.get(watcher.name, [])
+    )
+    subs[watcher.name] = filters
+    await ctx.tg.answer_callback(cb["id"])
+    if msg := cb.get("message"):
+        await ctx.tg.edit_message_text(
+            msg["chat"]["id"], msg["message_id"], reply.text, reply.buttons
+        )
+
+
+async def on_approval(ctx: Context, cb: dict, action: str, target: str) -> None:
+    if not ctx.is_admin(cb["from"]["id"]):
         await ctx.tg.answer_callback(cb["id"], "Admins only")
         return
-    action, _, target = cb.get("data", "").partition(":")
     target_id = int(target)
     name = ctx.state.pending.pop(target_id, None)
     if name is None:
@@ -141,9 +169,11 @@ async def cmd_status(ctx: Context, uid: int, args: list[str]) -> None:
 
 async def cmd_watcher(ctx: Context, uid: int, watcher: Watcher, args: list[str]) -> None:
     subs = ctx.state.subscriptions.setdefault(uid, {})
-    filters, reply = watcher.command(dict(subs.get(watcher.name, {})), args)
+    filters, reply = watcher.command(
+        dict(subs.get(watcher.name, {})), args, ctx.state.catalogs.get(watcher.name, [])
+    )
     subs[watcher.name] = filters
-    await ctx.tg.send_message(uid, reply)
+    await ctx.tg.send_message(uid, reply.text, reply.buttons)
 
 
 async def cmd_users(ctx: Context, uid: int, args: list[str]) -> None:
@@ -182,18 +212,49 @@ ADMIN_COMMANDS: dict[str, Handler] = {
 
 # ---- helpers --------------------------------------------------------------------------------
 
+SLOW_NOTE = "⏱ I read messages every ~10 minutes, so my replies can take a few minutes."
+
 
 def help_text(ctx: Context, uid: int) -> str:
-    text = (
-        "<b>Commands</b>\n"
-        "/subscribe &lt;name&gt; - get alerts\n"
-        "/unsubscribe &lt;name&gt; - stop alerts\n"
-        "/status - your subscriptions and last checks\n"
+    if not ctx.watchers:
+        return "No watchers are enabled yet."
+    intros = [w.intro for w in ctx.watchers.values() if w.intro]
+    commands = "\n".join(
+        f"/{name} - {html.escape(desc)}" for name, desc in menu(ctx, ctx.is_admin(uid))
     )
-    if ctx.is_admin(uid):
-        text += "/users - list users\n/remove &lt;id&gt; - remove a user\n"
-    text += "\n⏱ I check every ~10 minutes, so replies can take a few minutes.\n\n"
-    return text + watcher_list(ctx)
+    return "\n\n".join([*intros, "<b>Commands</b>\n" + commands, SLOW_NOTE])
+
+
+def menu(ctx: Context, admin: bool) -> list[tuple[str, str]]:
+    """The commands to show: (name without the slash, description)."""
+    items = [(w.name, w.description) for w in ctx.watchers.values()]
+    items += [("status", "When I last checked"), ("help", "How to use me")]
+    if admin:
+        items += [("users", "List users"), ("remove", "Remove a user (/remove <id>)")]
+    return items
+
+
+async def sync_menus(ctx: Context) -> None:
+    """Fill in Telegram's "/" menu (admins get theirs too). Only calls Telegram when it changed."""
+    admins = {admin: menu(ctx, admin=True) for admin in ctx.settings.admin_ids}
+    wanted = json.dumps({"everyone": menu(ctx, admin=False), "admins": admins})
+    if wanted == ctx.state.bot_commands:
+        return
+    try:
+        await ctx.tg.set_my_commands(menu(ctx, admin=False))
+        for admin, commands in admins.items():
+            await ctx.tg.set_my_commands(commands, chat_id=admin)
+    except TelegramError as exc:
+        log.warning("could not set the command menu: %s", exc)  # retried next run
+        return
+    if not ctx.tg.dry_run:
+        ctx.state.bot_commands = wanted
+
+
+def text_watcher(ctx: Context) -> Watcher | None:
+    """The watcher that plain messages go to, if exactly one takes them."""
+    takers = [w for w in ctx.watchers.values() if w.takes_text]
+    return takers[0] if len(takers) == 1 else None
 
 
 def watcher_list(ctx: Context) -> str:

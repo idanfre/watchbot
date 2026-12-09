@@ -4,7 +4,7 @@ from pathlib import Path
 
 import httpx
 
-from .commands import process_updates
+from .commands import process_updates, sync_menus
 from .config import Settings
 from .context import Context
 from .runner import run_watchers
@@ -53,6 +53,7 @@ async def run_once(
                 log.exception("could not process Telegram updates; running watchers anyway")
             except Exception:
                 log.exception("could not process Telegram updates; running watchers anyway")
+            await sync_menus(ctx)
             await run_watchers(ctx, only=only, force=force)
             state.prune_seen(ctx.now - SEEN_TTL)
         finally:

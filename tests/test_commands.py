@@ -1,5 +1,6 @@
-from watchbot.commands import process_updates
+from watchbot.commands import process_updates, sync_menus
 from watchbot.state import User
+from watchbot.watchers.base import Reply
 
 from .conftest import ADMIN, NOW, callback, message
 from .test_runner import FakeWatcher
@@ -98,8 +99,8 @@ def _user():
 
 async def test_watcher_command_subscribes_and_updates_filters(ctx):
     class Configurable(FakeWatcher):
-        def command(self, filters, args):
-            return {"words": [*filters.get("words", []), *args]}, "ok"
+        def command(self, filters, args, catalog):
+            return {"words": [*filters.get("words", []), *args]}, Reply("ok")
 
     ctx.watchers = {"fake": Configurable()}
     await run(ctx, message(1, ADMIN, "/fake hello world"))
@@ -111,3 +112,67 @@ async def test_strangers_cannot_use_watcher_commands(ctx):
     ctx.watchers = {"fake": FakeWatcher()}
     await run(ctx, message(1, STRANGER, "/fake"))
     assert ctx.state.subscriptions == {}
+
+
+class TextWatcher(FakeWatcher):
+    """Takes plain messages, and has a button that echoes its data."""
+
+    intro = "Send me a word."
+    takes_text = True
+
+    def command(self, filters, args, catalog):
+        return {"words": [*filters.get("words", []), *args]}, Reply("added", [[("x", "fake:x")]])
+
+    def button(self, filters, data, catalog):
+        return {"words": []}, Reply(f"pressed {data}")
+
+
+async def test_plain_message_goes_to_the_text_watcher(ctx):
+    ctx.watchers = {"fake": TextWatcher()}
+    await run(ctx, message(1, ADMIN, "hello there"))
+    assert ctx.state.subscriptions == {ADMIN: {"fake": {"words": ["hello", "there"]}}}
+    assert ctx.tg.sent == [(ADMIN, "added", [[("x", "fake:x")]])]
+
+
+async def test_plain_message_without_a_text_watcher_gets_help(ctx):
+    ctx.watchers = {"fake": FakeWatcher()}
+    await run(ctx, message(1, ADMIN, "hello"))
+    assert ctx.state.subscriptions == {}
+    assert "Commands" in ctx.tg.to(ADMIN)[0]
+
+
+async def test_watcher_button_edits_the_message(ctx):
+    ctx.watchers = {"fake": TextWatcher()}
+    ctx.state.users[STRANGER] = _user()
+    ctx.state.subscriptions[STRANGER] = {"fake": {"words": ["a"]}}
+    await run(ctx, callback(1, STRANGER, "fake:rm:abc"))
+    assert ctx.state.subscriptions[STRANGER] == {"fake": {"words": []}}
+    assert ctx.tg.edited == [(STRANGER, 99, "pressed rm:abc", None)]
+    assert ctx.tg.answered == [("cb1", None)]
+
+
+async def test_strangers_cannot_press_watcher_buttons(ctx):
+    ctx.watchers = {"fake": TextWatcher()}
+    await run(ctx, callback(1, STRANGER, "fake:rm:abc"))
+    assert ctx.state.subscriptions == {}
+    assert ctx.tg.edited == []
+
+
+async def test_welcome_starts_with_the_intro_and_hides_admin_commands(ctx):
+    ctx.watchers = {"fake": TextWatcher()}
+    await run(ctx, message(1, STRANGER, "/start"), callback(2, ADMIN, f"approve:{STRANGER}"))
+    welcome = ctx.tg.to(STRANGER)[-1]
+    assert welcome.startswith("✅ You're in!\n\nSend me a word.")
+    assert "/fake" in welcome and "/users" not in welcome and "/subscribe" not in welcome
+
+
+async def test_menus_are_set_once(ctx):
+    ctx.watchers = {"fake": FakeWatcher()}
+    await sync_menus(ctx)
+    assert ("fake", "test watcher") in ctx.tg.menus[None]
+    assert ("users", "List users") not in ctx.tg.menus[None]
+    assert ("users", "List users") in ctx.tg.menus[ADMIN]
+
+    ctx.tg.menus.clear()
+    await sync_menus(ctx)
+    assert ctx.tg.menus == {}  # unchanged, so not re-sent
