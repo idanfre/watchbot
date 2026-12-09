@@ -26,3 +26,7 @@ line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.vercel]
+# The webhook function (Telegram sends each message here). Vercel needs it named here.
+entrypoint = "api.telegram:handler"
