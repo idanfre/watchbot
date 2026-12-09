@@ -1,0 +1,60 @@
+name: watchbot
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch: {}
+
+# Never let two runs overlap: they'd overwrite each other's state.
+concurrency:
+  group: watchbot
+  cancel-in-progress: false
+
+permissions:
+  contents: write # only for the keepalive commit below
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out private state repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/watchbot-state
+          token: ${{ secrets.STATE_REPO_TOKEN }}
+          path: state
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Run
+        run: uv run --frozen --no-dev python -m watchbot run-once --state state/state.json
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          SPAREEAT_EMAIL: ${{ secrets.SPAREEAT_EMAIL }}
+          SPAREEAT_PASSWORD: ${{ secrets.SPAREEAT_PASSWORD }}
+
+      - name: Save state
+        if: always()
+        working-directory: state
+        run: |
+          git config user.name "watchbot"
+          git config user.email "watchbot@users.noreply.github.com"
+          git add state.json 2>/dev/null || exit 0
+          git diff --cached --quiet || { git commit -qm "state $(date -u +%FT%TZ)" && git push -q; }
+
+      # GitHub disables scheduled workflows after 60 days without commits in this repo.
+      - name: Keepalive
+        run: |
+          age_days=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+          if [ "$age_days" -ge 50 ]; then
+            git config user.name "watchbot"
+            git config user.email "watchbot@users.noreply.github.com"
+            git commit -q --allow-empty -m "keepalive"
+            git push -q
+          fi

@@ -1,0 +1,135 @@
+import copy
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from watchbot.config import Settings
+from watchbot.runner import run_watchers
+from watchbot.watchers.spareeat import SpareEatError, SpareEatWatcher, login, parse
+
+from .conftest import ADMIN
+
+SAMPLE = json.loads((Path(__file__).parent / "fixtures" / "spareeat_sample.json").read_text())
+
+
+def watcher() -> SpareEatWatcher:
+    return SpareEatWatcher(
+        Settings(
+            _env_file=None,
+            telegram_token="t",
+            admin_ids=[1],
+            spareeat_email="a@b.c",
+            spareeat_password="pw",
+        )
+    )
+
+
+def fake_api(search_body=SAMPLE, login_body=None, calls=None) -> httpx.AsyncClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if calls is not None:
+            calls.append((request.url.path, json.loads(request.content)))
+        if request.url.path.endswith("/Login"):
+            return httpx.Response(200, json=login_body or {"Token": "tok", "Message": ""})
+        return httpx.Response(200, json=search_body)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def with_tibi_basket(items_left: int = 2) -> dict:
+    """The real sample, but Tibi (sold out in it) has baskets."""
+    body = copy.deepcopy(SAMPLE)
+    body["Results"][0]["ItemsLeft"] = items_left
+    return body
+
+
+def test_parse_keeps_only_orderable_baskets():
+    # Sample is real data: Tibi and Cafe Shahar sold out, Patio has no basket (ProductId null).
+    items = parse(SAMPLE)
+    assert [i.key for i in items] == ["3942:2026-12-08", "542:2026-12-08", "436:2026-12-09"]
+
+    meron = items[1]
+    assert "מאפיית מירון" in meron.text and "5 left" in meron.text
+    assert "₪35 (-50%)" in meron.text and "today 20:00-20:30" in meron.text
+    assert meron.photo_url.startswith("http://api.spareeat.com/")
+    assert "tomorrow 07:30-11:00" in items[2].text
+
+
+def test_matches_favourites_in_hebrew_or_english():
+    w = watcher()
+    tibi = parse(with_tibi_basket())[0]
+    assert w.matches(tibi, {"stores": ["טיבי"]})
+    assert w.matches(tibi, {"stores": ["tibi"]})
+    assert not w.matches(tibi, {"stores": ["מירון"]})
+    assert not w.matches(tibi, {"stores": []})  # no favourites = no alerts
+
+
+def test_command_add_remove_list():
+    w = watcher()
+    filters, reply = w.command({}, ["add", "טיבי"])
+    assert filters == {"stores": ["טיבי"]} and "Added" in reply
+    filters, _ = w.command(filters, ["add", "טיבי"])  # no duplicates
+    filters, _ = w.command(filters, ["add", "Cafe", "Lu"])  # multi-word names
+    assert filters == {"stores": ["טיבי", "Cafe Lu"]}
+    filters, reply = w.command(filters, ["remove", "cafe lu"])
+    assert filters == {"stores": ["טיבי"]} and "Removed" in reply
+    filters, reply = w.command(filters, [])
+    assert "טיבי" in reply
+    filters, reply = w.command(filters, ["remove", "טיבי"])
+    assert filters == {"stores": []} and "no alerts" in reply
+
+
+def test_command_without_add_keyword_adds():
+    filters, reply = watcher().command({}, ["מאפיית", "מירון"])
+    assert filters == {"stores": ["מאפיית מירון"]} and "Added" in reply
+
+
+async def test_fetch_logs_in_and_sends_token():
+    calls = []
+    async with fake_api(calls=calls) as http:
+        items = await watcher().fetch(http, {})
+    assert calls == [
+        ("/api/Users/Login", {"Email": "a@b.c", "Password": "pw"}),
+        ("/api/Search/GetSearchResults", {"Token": "tok"}),
+    ]
+    assert len(items) == 3
+
+
+async def test_bad_login_raises():
+    async with fake_api(login_body={"Token": None, "Message": "wrong password"}) as http:
+        with pytest.raises(SpareEatError, match="wrong password"):
+            await login(http, "a@b.c", "nope")
+
+
+async def test_alert_when_favourite_gets_a_basket(ctx):
+    """The real use case: Tibi is sold out, later a basket appears, alert exactly once."""
+    calls = []
+    ctx.watchers = {"spareeat": watcher()}
+    ctx.state.subscriptions = {
+        ADMIN: {"spareeat": {"stores": ["טיבי"]}},
+        2: {"spareeat": {"stores": ["מירון"]}},
+    }
+
+    async with fake_api(calls=calls) as http:  # Tibi sold out, Meron available
+        ctx.http = http
+        await run_watchers(ctx)
+    assert ctx.tg.to(ADMIN) == []
+    assert len(ctx.tg.to(2)) == 1 and "מירון" in ctx.tg.to(2)[0]
+    assert len(calls) == 2  # one login + one search, shared by both users
+
+    async with fake_api(search_body=with_tibi_basket()) as http:  # Tibi has baskets now
+        ctx.http = http
+        await run_watchers(ctx)
+        await run_watchers(ctx)
+    assert len(ctx.tg.to(ADMIN)) == 1 and "טיבי" in ctx.tg.to(ADMIN)[0]
+    assert len(ctx.tg.to(2)) == 1  # Meron not repeated
+
+
+def test_punctuation_around_names_is_ignored():
+    w = watcher()
+    filters, _ = w.command({}, ["טיבי."])
+    assert filters == {"stores": ["טיבי"]}
+    tibi = parse(with_tibi_basket())[0]
+    assert w.matches(tibi, {"stores": ["טיבי."]})  # names saved before this fix still match
+    assert not w.matches(tibi, {"stores": ["."]})

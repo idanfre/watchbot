@@ -1,0 +1,31 @@
+from typing import Annotated
+from zoneinfo import ZoneInfo
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Read from environment variables (or a local .env file)."""
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    telegram_token: str
+    admin_ids: Annotated[list[int], NoDecode]
+    timezone: str = "Asia/Jerusalem"
+
+    # SpareEat account the bot signs in with (enables the spareeat watcher).
+    spareeat_email: str = ""
+    spareeat_password: str = ""
+
+    @field_validator("admin_ids", mode="before")
+    @classmethod
+    def _split_ids(cls, value: object) -> object:
+        # ADMIN_IDS="111, 222" -> [111, 222]
+        if isinstance(value, str):
+            return [int(part) for part in value.split(",") if part.strip()]
+        return value
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)

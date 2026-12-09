@@ -1,0 +1,32 @@
+import argparse
+import asyncio
+import logging
+from pathlib import Path
+
+from .app import run_once
+from .config import Settings
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="watchbot")
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run-once", help="handle bot messages, then run due watchers")
+    run.add_argument("--state", type=Path, default=Path("state.json"))
+    run.add_argument("--only", action="append", metavar="WATCHER", help="run only this watcher")
+    run.add_argument("--force", action="store_true", help="ignore watcher intervals")
+    run.add_argument("--dry-run", action="store_true", help="print messages instead of sending")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    # httpx logs every request URL at INFO, and Telegram URLs contain the bot token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+    asyncio.run(
+        run_once(Settings(), args.state, only=args.only, force=args.force, dry_run=args.dry_run)
+    )
+
+
+if __name__ == "__main__":
+    main()
