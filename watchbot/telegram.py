@@ -5,14 +5,13 @@ from typing import Any
 
 import httpx
 
-from .watchers.base import Item
+from .watchers.base import Buttons, Item
 
 log = logging.getLogger(__name__)
 
 API = "https://api.telegram.org"
 
-# Inline keyboard: rows of (label, callback_data)
-Buttons = list[list[tuple[str, str]]]
+__all__ = ["Buttons", "Telegram", "TelegramError"]
 
 
 class TelegramError(RuntimeError):
@@ -23,7 +22,7 @@ class Telegram:
     def __init__(self, token: str, http: httpx.AsyncClient, dry_run: bool = False) -> None:
         self._token = token
         self._http = http
-        self._dry_run = dry_run
+        self.dry_run = dry_run
 
     async def _call(self, method: str, **params: Any) -> Any:
         params = {k: v for k, v in params.items() if v is not None}
@@ -36,14 +35,17 @@ class Telegram:
             raise TelegramError(f"{method}: {data.get('description', resp.status_code)}")
         return data["result"]
 
-    async def get_updates(self, offset: int) -> list[dict]:
-        # timeout=0: return immediately. We're a short-lived job, not a long-poller.
-        return await self._call(
-            "getUpdates", offset=offset, timeout=0, allowed_updates=["message", "callback_query"]
+    async def set_webhook(self, url: str, secret: str) -> None:
+        """Make Telegram POST each message to `url`, with `secret` in a header."""
+        await self._call(
+            "setWebhook",
+            url=url,
+            secret_token=secret,
+            allowed_updates=["message", "callback_query"],
         )
 
     async def send_message(self, chat_id: int, text: str, buttons: Buttons | None = None) -> None:
-        if self._dry_run:
+        if self.dry_run:
             print(f"[dry-run] -> {chat_id}: {text}  {buttons or ''}")
             return
         await self._call(
@@ -56,7 +58,7 @@ class Telegram:
         )
 
     async def send_item(self, chat_id: int, item: Item) -> None:
-        if item.photo_url and not self._dry_run:
+        if item.photo_url and not self.dry_run:
             try:
                 await self._call(
                     "sendPhoto",
@@ -72,21 +74,40 @@ class Telegram:
         await self.send_message(chat_id, item.text)
 
     async def answer_callback(self, callback_id: str, text: str | None = None) -> None:
-        if self._dry_run:
+        if self.dry_run:
             print(f"[dry-run] answer callback: {text}")
             return
         await self._call("answerCallbackQuery", callback_query_id=callback_id, text=text)
 
-    async def edit_message_text(self, chat_id: int, message_id: int, text: str) -> None:
-        if self._dry_run:
-            print(f"[dry-run] edit {chat_id}/{message_id}: {text}")
+    async def edit_message_text(
+        self, chat_id: int, message_id: int, text: str, buttons: Buttons | None = None
+    ) -> None:
+        if self.dry_run:
+            print(f"[dry-run] edit {chat_id}/{message_id}: {text}  {buttons or ''}")
+            return
+        try:
+            await self._call(
+                "editMessageText",
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode="HTML",
+                link_preview_options={"is_disabled": True},
+                reply_markup=_keyboard(buttons),
+            )
+        except TelegramError as exc:
+            if "message is not modified" not in str(exc):  # pressing the same button twice
+                raise
+
+    async def set_my_commands(self, commands: list[tuple[str, str]], chat_id: int | None = None):
+        """Set the "/" menu: (command without the slash, description). chat_id: one chat only."""
+        if self.dry_run:
+            print(f"[dry-run] commands for {chat_id or 'everyone'}: {commands}")
             return
         await self._call(
-            "editMessageText",
-            chat_id=chat_id,
-            message_id=message_id,
-            text=text,
-            parse_mode="HTML",
+            "setMyCommands",
+            commands=[{"command": c, "description": d} for c, d in commands],
+            scope={"type": "chat", "chat_id": chat_id} if chat_id else {"type": "default"},
         )
 
 

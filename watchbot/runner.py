@@ -53,6 +53,8 @@ async def check(ctx: Context, watcher: Watcher, subscribers: dict[int, dict]) ->
 
     for query_json, uids in groups.items():
         items = await watcher.fetch(ctx.http, json.loads(query_json))
+        if watcher.catalog:
+            ctx.state.catalogs[watcher.name] = sorted(set(watcher.catalog))
         log.info("%s: %d item(s) for %d user(s)", watcher.name, len(items), len(uids))
         for item in items:
             for uid in uids:

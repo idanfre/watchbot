@@ -1,25 +1,9 @@
 from datetime import timedelta
 
 from watchbot.config import Settings
-from watchbot.state import State, User, WatcherStatus, load_state, save_state
+from watchbot.state import State
 
 from .conftest import NOW
-
-
-def test_roundtrip(tmp_path):
-    state = State(tg_offset=7)
-    state.users[123] = User(name="Dana", approved_at=NOW)
-    state.subscriptions[123] = {"spareeat": {}}
-    state.watchers["spareeat"] = WatcherStatus(last_run=NOW)
-    state.mark_seen("spareeat", "123:x", NOW)
-
-    path = tmp_path / "sub" / "state.json"
-    save_state(state, path)
-    assert load_state(path) == state
-
-
-def test_missing_file_gives_empty_state(tmp_path):
-    assert load_state(tmp_path / "nope.json") == State()
 
 
 def test_prune_seen():

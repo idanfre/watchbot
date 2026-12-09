@@ -15,14 +15,12 @@ class FakeTelegram:
     """Records what the bot would send, instead of calling Telegram."""
 
     def __init__(self) -> None:
-        self.updates: list[dict] = []
         self.sent: list[tuple[int, str, object]] = []
         self.answered: list[tuple[str, str | None]] = []
         self.edited: list[tuple[int, int, str]] = []
         self.blocked: set[int] = set()  # chat ids that raise on send
-
-    async def get_updates(self, offset: int) -> list[dict]:
-        return [u for u in self.updates if u["update_id"] >= offset]
+        self.menus: dict[int | None, list[tuple[str, str]]] = {}  # chat id (None = all) -> menu
+        self.dry_run = False
 
     async def send_message(self, chat_id, text, buttons=None) -> None:
         if chat_id in self.blocked:
@@ -35,8 +33,11 @@ class FakeTelegram:
     async def answer_callback(self, callback_id, text=None) -> None:
         self.answered.append((callback_id, text))
 
-    async def edit_message_text(self, chat_id, message_id, text) -> None:
-        self.edited.append((chat_id, message_id, text))
+    async def edit_message_text(self, chat_id, message_id, text, buttons=None) -> None:
+        self.edited.append((chat_id, message_id, text, buttons))
+
+    async def set_my_commands(self, commands, chat_id=None) -> None:
+        self.menus[chat_id] = commands
 
     def to(self, chat_id: int) -> list[str]:
         return [text for cid, text, _ in self.sent if cid == chat_id]

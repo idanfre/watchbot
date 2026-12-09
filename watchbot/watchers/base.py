@@ -5,6 +5,17 @@ from typing import Any
 
 import httpx
 
+# Inline keyboard: rows of (label, callback_data)
+Buttons = list[list[tuple[str, str]]]
+
+
+@dataclass(frozen=True)
+class Reply:
+    """A message to send back to a user: Telegram HTML, with optional inline buttons."""
+
+    text: str
+    buttons: Buttons | None = None
+
 
 @dataclass(frozen=True)
 class Item:
@@ -27,6 +38,14 @@ class Watcher(ABC):
     name: str
     description: str
     interval: timedelta = timedelta(0)  # 0 = check on every run
+    # One line for the welcome message, telling a new user what to do first.
+    intro: str = ""
+    # True: a plain message (no /command) is handled as `/<name> <message>`.
+    # Only used when exactly one enabled watcher sets it.
+    takes_text: bool = False
+    # Names users can pick from (e.g. every store). Set it in fetch(); the runner saves it in
+    # the state, and command() gets the last saved one to spot typos.
+    catalog: list[str] | None = None
 
     @abstractmethod
     async def fetch(self, http: httpx.AsyncClient, query: dict) -> list[Item]:
@@ -48,9 +67,17 @@ class Watcher(ABC):
         """Whether this user wants this item. Default: everything their query returned."""
         return True
 
-    def command(self, filters: dict, args: list[str]) -> tuple[dict, str]:
-        """Handle `/<name> ...` from a user. Return (new filters, reply as Telegram HTML).
+    def command(self, filters: dict, args: list[str], catalog: list[str]) -> tuple[dict, Reply]:
+        """Handle `/<name> ...` from a user. Return (new filters, reply).
 
-        Calling it subscribes the user to this watcher.
+        Calling it subscribes the user to this watcher. `catalog` is the last saved catalog
+        ([] if none yet).
         """
-        return filters, f"<b>{self.name}</b> has no settings. You're subscribed."
+        return filters, Reply(f"<b>{self.name}</b> has no settings. You're subscribed.")
+
+    def button(self, filters: dict, data: str, catalog: list[str]) -> tuple[dict, Reply]:
+        """Handle a press on a button this watcher sent, whose callback data was `<name>:<data>`.
+
+        The reply replaces the message the button was on. Default: show the settings again.
+        """
+        return self.command(filters, [], catalog)

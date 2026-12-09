@@ -6,13 +6,15 @@ The API was taken from the Android app (v10.4, spareeat.com.spareeat):
 A shop has a basket on offer when ProductId > 0 and ItemsLeft > 0 (same rule as the app).
 """
 
+import hashlib
 import html
+from difflib import SequenceMatcher
 from typing import Any
 
 import httpx
 
 from ..config import Settings
-from .base import Item, Watcher
+from .base import Buttons, Item, Reply, Watcher
 
 BASE_URL = "https://api.spareeat.com/"
 
@@ -24,6 +26,11 @@ class SpareEatError(RuntimeError):
 class SpareEatWatcher(Watcher):
     name = "spareeat"
     description = "Alert when your favourite stores have a basket"
+    intro = (
+        "🧺 Send me the name of a store you like (for example <i>טיבי</i>) and I'll message "
+        "you when it has a surprise basket."
+    )
+    takes_text = True
 
     def __init__(self, settings: Settings) -> None:
         self.email = settings.spareeat_email
@@ -33,7 +40,9 @@ class SpareEatWatcher(Watcher):
 
     async def fetch(self, http: httpx.AsyncClient, query: dict) -> list[Item]:
         token = await login(http, self.email, self.password)
-        return parse(await search(http, token))
+        body = await search(http, token)
+        self.catalog = store_names(body)
+        return parse(body)
 
     def query(self, filters: dict) -> dict:
         return {}  # one search returns every store; favourites are matched locally
@@ -42,47 +51,77 @@ class SpareEatWatcher(Watcher):
         # No favourites = no alerts: hundreds of stores have baskets at any moment.
         return any(store_matches(item.data, s) for s in filters.get("stores", []))
 
-    # ---- /spareeat command --------------------------------------------------------------------
+    # ---- /spareeat command and its buttons ----------------------------------------------------
 
-    def command(self, filters: dict, args: list[str]) -> tuple[dict, str]:
+    def command(self, filters: dict, args: list[str], catalog: list[str]) -> tuple[dict, Reply]:
         stores: list[str] = list(filters.get("stores", []))
         if args and args[0].lower() not in ("add", "remove", "list"):
-            args = ["add", *args]  # "/spareeat טיבי" means add
+            args = ["add", *args]  # "/spareeat טיבי" (or just "טיבי") means add
         action = args[0].lower() if args else "list"
         name = clean_name(" ".join(args[1:]))
+        notes: list[str] = []
+        fixes: Buttons = []
 
         if action == "add" and name:
             if name.casefold() not in (s.casefold() for s in stores):
                 stores.append(name)
-            reply = f"⭐ Added <b>{html.escape(name)}</b>."
+            notes.append(f"⭐ Added <b>{html.escape(name)}</b>.")
+            if catalog and not any(name_matches(c, name) for c in catalog):
+                close = suggestions(name, catalog)
+                notes.append(
+                    f"⚠️ I don't see a store called <b>{html.escape(name)}</b> on SpareEat "
+                    "right now, so check the spelling." + (" Did you mean:" if close else "")
+                )
+                fixes = [
+                    [(f"✏️ {c}", f"{self.name}:fix:{short_id(name)}:{short_id(c)}")] for c in close
+                ]
         elif action == "remove" and name:
             kept = [s for s in stores if s.casefold() != name.casefold()]
-            reply = (
+            notes.append(
                 f"🗑 Removed <b>{html.escape(name)}</b>."
                 if len(kept) < len(stores)
                 else f"<b>{html.escape(name)}</b> isn't in your list."
             )
             stores = kept
-        elif action == "list":
-            reply = ""
-        else:
-            return filters, SPAREEAT_HELP
+        elif action != "list":
+            return filters, self.view(stores, [], [])
 
-        filters = {**filters, "stores": stores}
+        return {**filters, "stores": stores}, self.view(stores, notes, fixes)
+
+    def button(self, filters: dict, data: str, catalog: list[str]) -> tuple[dict, Reply]:
+        stores: list[str] = list(filters.get("stores", []))
+        action, _, ids = data.partition(":")
+        old_id, _, new_id = ids.partition(":")
+        old = next((s for s in stores if short_id(s) == old_id), None)
+        notes: list[str] = []
+
+        if action == "rm":
+            if old is not None:
+                stores.remove(old)
+                notes.append(f"🗑 Removed <b>{html.escape(old)}</b>.")
+        elif action == "fix":
+            new = next((c for c in catalog if short_id(c) == new_id), None)
+            if new is not None:
+                stores = [s for s in stores if s is not old]
+                if new.casefold() not in (s.casefold() for s in stores):
+                    stores.append(new)
+                notes.append(f"⭐ Changed to <b>{html.escape(new)}</b>.")
+
+        return {**filters, "stores": stores}, self.view(stores, notes, [])
+
+    def view(self, stores: list[str], notes: list[str], extra: Buttons) -> Reply:
+        """The user's store list, with a ❌ button per store."""
         listing = (
             "<b>Your stores:</b>\n" + "\n".join(f"• {html.escape(s)}" for s in stores)
             if stores
-            else "No favourite stores yet, so no alerts. Add one below 👇"
+            else "You have no favourite stores yet, so no alerts."
         )
-        return filters, "\n\n".join(p for p in (reply, listing, SPAREEAT_HELP) if p)
+        text = "\n\n".join([*notes, listing, SPAREEAT_HELP])
+        buttons = extra + [[(f"❌ {s}", f"{self.name}:rm:{short_id(s)}")] for s in stores]
+        return Reply(text, buttons or None)
 
 
-SPAREEAT_HELP = (
-    "<b>/spareeat</b> settings:\n"
-    "/spareeat &lt;store&gt; - add a favourite (part of the name is enough)\n"
-    "/spareeat remove &lt;store&gt;\n"
-    "/spareeat list"
-)
+SPAREEAT_HELP = "Send me a store name to add it (part of the name is enough). Tap ❌ to remove one."
 
 
 # ---- API calls ------------------------------------------------------------------------------
@@ -143,11 +182,43 @@ def clean_name(name: str) -> str:
 
 
 def store_matches(shop: dict, wanted: str) -> bool:
-    wanted = clean_name(wanted).casefold()
-    if not wanted:
-        return False
     names = (shop.get("HebrewRestaurantName"), shop.get("RestaurantName"), shop.get("BoxName"))
-    return any(wanted in n.casefold() for n in names if n)
+    return any(name_matches(n, wanted) for n in names if n)
+
+
+def name_matches(name: str, wanted: str) -> bool:
+    wanted = clean_name(wanted).casefold()
+    return bool(wanted) and wanted in name.casefold()
+
+
+def store_names(body: dict) -> list[str]:
+    """Every store in a search response, in Hebrew and English, sold out or not."""
+    names = set()
+    for shop in body.get("Results") or []:
+        for key in ("HebrewRestaurantName", "RestaurantName"):
+            if name := " ".join((shop.get(key) or "").split()):
+                names.add(name)
+    return sorted(names)
+
+
+def suggestions(wanted: str, catalog: list[str], limit: int = 3) -> list[str]:
+    """Store names that look like a typo of `wanted`, best first.
+
+    Compares with each word too, so "טיבו" finds "קונדיטורית טיבי".
+    """
+    wanted = wanted.casefold()
+    scored = []
+    for name in catalog:
+        parts = [name, *name.split()]
+        score = max(SequenceMatcher(None, wanted, p.casefold()).ratio() for p in parts)
+        if score >= 0.6:
+            scored.append((-score, name))
+    return [name for _, name in sorted(scored)[:limit]]
+
+
+def short_id(name: str) -> str:
+    """A short, stable id for a name, for button data (Telegram allows only 64 bytes)."""
+    return hashlib.sha1(name.casefold().encode()).hexdigest()[:8]
 
 
 def format_shop(shop: dict) -> str:

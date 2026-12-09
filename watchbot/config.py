@@ -18,6 +18,13 @@ class Settings(BaseSettings):
     spareeat_email: str = ""
     spareeat_password: str = ""
 
+    # Webhook (instant replies). WEBHOOK_SECRET: any long random string, also given to Telegram.
+    webhook_secret: str = ""
+    # Private repo with users.json and state.json ("owner/watchbot-state"), and a token that can
+    # write its contents. Only the webhook needs these; the job uses a checkout of the repo.
+    state_repo: str = ""
+    state_repo_token: str = ""
+
     @field_validator("admin_ids", mode="before")
     @classmethod
     def _split_ids(cls, value: object) -> object:

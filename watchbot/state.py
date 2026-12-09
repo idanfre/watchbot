@@ -1,7 +1,6 @@
-"""Everything the bot remembers between runs, stored as one JSON file."""
+"""Everything the bot remembers between runs. store.py keeps it in two JSON files."""
 
 from datetime import datetime
-from pathlib import Path
 
 from pydantic import BaseModel, Field
 
@@ -20,14 +19,19 @@ class WatcherStatus(BaseModel):
 
 
 class State(BaseModel):
-    tg_offset: int = 0
+    # Written by the webhook (users.json)
     users: dict[int, User] = Field(default_factory=dict)
     pending: dict[int, str] = Field(default_factory=dict)  # user id -> display name
     # user id -> watcher name -> that user's filters for it ({} = no filters)
     subscriptions: dict[int, dict[str, dict]] = Field(default_factory=dict)
+    # Written by the scheduled job (state.json)
     watchers: dict[str, WatcherStatus] = Field(default_factory=dict)
     # watcher name -> "<user id>:<item key>" -> when it was sent
     seen: dict[str, dict[str, datetime]] = Field(default_factory=dict)
+    # watcher name -> the names users can pick from, as of its last successful fetch
+    catalogs: dict[str, list[str]] = Field(default_factory=dict)
+    # the "/" menus last sent to Telegram, so they're only re-sent when they change
+    bot_commands: str = ""
 
     def subscribers(self, watcher: str) -> dict[int, dict]:
         return {uid: subs[watcher] for uid, subs in self.subscriptions.items() if watcher in subs}
@@ -47,16 +51,3 @@ class State(BaseModel):
         for keys in self.seen.values():
             for key in [k for k, when in keys.items() if when < older_than]:
                 del keys[key]
-
-
-def load_state(path: Path) -> State:
-    if not path.exists():
-        return State()
-    return State.model_validate_json(path.read_text(encoding="utf-8"))
-
-
-def save_state(state: State, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(state.model_dump_json(indent=2), encoding="utf-8")
-    tmp.replace(path)  # atomic: never leaves a half-written state file
