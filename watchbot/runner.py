@@ -64,7 +64,7 @@ async def check(ctx: Context, watcher: Watcher, subscribers: dict[int, dict]) ->
                 try:
                     await ctx.tg.send_item(uid, item)
                 except TelegramError as exc:
-                    log.warning("could not send to %s: %s", uid, exc)
+                    log.warning("could not send an alert to a user: %s", exc)
                     continue  # not marked as seen, so it's retried next run
                 ctx.state.mark_seen(watcher.name, seen_key, ctx.now)
 

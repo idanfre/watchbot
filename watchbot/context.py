@@ -37,4 +37,4 @@ class Context:
             try:
                 await self.tg.send_message(admin, text, buttons)
             except TelegramError as exc:
-                log.warning("could not notify admin %s: %s", admin, exc)
+                log.warning("could not notify an admin: %s", exc)
