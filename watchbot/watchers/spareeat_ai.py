@@ -108,11 +108,12 @@ exactly as written, without words like "add".
   - max_price: in shekels, or null.
   - min_rating: 0-5, or null. "Good"/"well rated" means 4.3.
   - near: the place the user named (a city, neighbourhood or street in Israel), or null if no \
-place was named; never guess a place, and "near me" is not a place. "name": the place in the \
-user's language, with its city if it isn't one ("Haifa", "מרכז הכרמל, חיפה"). "is_city": true \
-for a whole city or town, false for a neighbourhood, street or landmark. "lat", "lon": its \
-centre. "km": a radius, 5 for a city, 2 for a neighbourhood, 1 for a street, or what the user \
-asked for.
+place was named; never guess a place, and "near me" is not a place. "said": the words in the \
+message that name the place, copied exactly, without a prefix letter like ב or ל ("בחיפה" -> \
+"חיפה", "near Carmel Center" -> "Carmel Center"). "is_city": true for a whole city or town, \
+false for a neighbourhood, street or landmark. \
+"lat", "lon": its centre. "km": a radius, 5 for a city, 2 for a neighbourhood, 1 for a street, \
+or what the user asked for.
   - pickup_after / pickup_before: "HH:MM", 24-hour, or null. "Evening" means after 17:00, \
 "morning" before 12:00.
 - kind "list": the user asks what they're subscribed to.
@@ -149,13 +150,13 @@ SCHEMA = {
                                 {
                                     "type": "object",
                                     "properties": {
-                                        "name": {"type": "string"},
+                                        "said": {"type": "string"},
                                         "is_city": {"type": "boolean"},
                                         "lat": {"type": "number"},
                                         "lon": {"type": "number"},
                                         "km": {"type": "number"},
                                     },
-                                    "required": ["name", "is_city", "lat", "lon", "km"],
+                                    "required": ["said", "is_city", "lat", "lon", "km"],
                                 },
                             ]
                         },
