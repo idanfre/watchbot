@@ -57,6 +57,7 @@ jobs:
 
       # GitHub disables scheduled workflows after 60 days without commits in this repo.
       - name: Keepalive
+        if: always() # also when the run failed, e.g. a failed login
         run: |
           age_days=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
           if [ "$age_days" -ge 50 ]; then

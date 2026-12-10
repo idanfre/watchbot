@@ -21,7 +21,7 @@ import httpx
 
 from ..config import Settings
 from ..gemini import GeminiError
-from .base import Buttons, Item, Reply, Watcher
+from .base import Buttons, Item, LoginFailed, Reply, Watcher
 from .spareeat_ai import (
     MAX_WISHES,
     Wish,
@@ -41,6 +41,10 @@ HEADERS = {"User-Agent": "okhttp/4.12.0"}
 
 
 class SpareEatError(RuntimeError):
+    pass
+
+
+class SpareEatLoginError(SpareEatError, LoginFailed):
     pass
 
 
@@ -327,11 +331,14 @@ async def login(http: httpx.AsyncClient, email: str, password: str) -> str:
         json={"Email": email, "Password": password},
         headers=HEADERS,
     )
-    body = _json(resp, "login")
+    try:
+        body = _json(resp, "login")
+    except SpareEatError as exc:
+        raise SpareEatLoginError(str(exc)) from None
     token = body.get("Token") if isinstance(body, dict) else None
     if not token:
         message = body.get("Message") if isinstance(body, dict) else None
-        raise SpareEatError(f"login failed: {message or 'no token in response'}")
+        raise SpareEatLoginError(f"login failed: {message or 'no token in response'}")
     return token
 
 
@@ -352,7 +359,13 @@ def _json(resp: httpx.Response, what: str) -> Any:
         ray = resp.headers["cf-ray"].split("-")[0]
         raise SpareEatError(f"{what}: blocked by Cloudflare (Ray ID {ray})")
     if resp.status_code != 200:
-        raise SpareEatError(f"{what}: HTTP {resp.status_code}")
+        try:  # a wrong password is HTTP 400 with {"Message": "Password or email not match"}
+            message = resp.json().get("Message")
+        except (ValueError, AttributeError):
+            message = None
+        raise SpareEatError(
+            f"{what}: HTTP {resp.status_code}" + (f" ({message})" if message else "")
+        )
     try:
         return resp.json()
     except ValueError:

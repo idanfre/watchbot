@@ -9,7 +9,7 @@ from datetime import timedelta
 from .context import Context
 from .state import WatcherStatus
 from .telegram import TelegramError
-from .watchers.base import Watcher
+from .watchers.base import LoginFailed, Watcher
 
 log = logging.getLogger(__name__)
 
@@ -19,6 +19,8 @@ SCHEDULE_SLACK = timedelta(minutes=3)
 
 
 async def run_watchers(ctx: Context, only: list[str] | None = None, force: bool = False) -> None:
+    """Raises LoginFailed after running every watcher if one couldn't log in, so the job fails."""
+    login_failed: LoginFailed | None = None
     for watcher in ctx.watchers.values():
         if only and watcher.name not in only:
             continue
@@ -37,8 +39,12 @@ async def run_watchers(ctx: Context, only: list[str] | None = None, force: bool 
         except Exception as exc:
             log.exception("%s failed", watcher.name)
             await record_failure(ctx, watcher, status, exc)
+            if isinstance(exc, LoginFailed):
+                login_failed = login_failed or exc
         else:
             await record_success(ctx, watcher, status)
+    if login_failed:
+        raise login_failed
 
 
 def is_due(status: WatcherStatus, watcher: Watcher, ctx: Context) -> bool:

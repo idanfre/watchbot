@@ -1,7 +1,9 @@
 from datetime import timedelta
 
+import pytest
+
 from watchbot.runner import run_watchers
-from watchbot.watchers.base import Item, Watcher
+from watchbot.watchers.base import Item, LoginFailed, Watcher
 
 from .conftest import ADMIN
 
@@ -83,6 +85,27 @@ async def test_failure_alerts_admin_once_then_recovery(ctx):
     await run_watchers(ctx)
     assert "working again" in ctx.tg.to(ADMIN)[-1]
     assert ctx.state.watchers["fake"].fail_count == 0
+
+
+async def test_login_failure_fails_the_run_after_the_other_watchers(ctx):
+    broken, working = FakeWatcher(), FakeWatcher([Item("a", "A")])
+    broken.error = LoginFailed("wrong password")
+    working.name = "other"
+    ctx.watchers = {"fake": broken, "other": working}
+    ctx.state.subscriptions[ADMIN] = {"fake": {}, "other": {}}
+
+    with pytest.raises(LoginFailed, match="wrong password"):
+        await run_watchers(ctx)
+    assert ctx.tg.to(ADMIN) == ["A"]  # the other watcher still ran
+    assert ctx.state.watchers["fake"].fail_count == 1  # and the failure was recorded
+
+
+async def test_other_failures_dont_fail_the_run(ctx):
+    watcher = FakeWatcher()
+    watcher.error = RuntimeError("search timed out")
+    setup(ctx, watcher)
+    await run_watchers(ctx)  # doesn't raise
+    assert ctx.state.watchers["fake"].fail_count == 1
 
 
 async def test_failed_send_is_retried_next_run(ctx):
