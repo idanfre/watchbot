@@ -20,15 +20,13 @@ import httpx
 
 from ..config import Settings
 from ..gemini import GeminiError
-from ..geocode import GeocodeError
 from .base import Buttons, Item, Reply, Watcher
 from .spareeat_ai import (
     MAX_WISHES,
-    PlaceNotFound,
     Wish,
     describe,
     interpret,
-    locate,
+    to_place,
     to_wish,
     wish_matches,
 )
@@ -86,6 +84,7 @@ class SpareEatWatcher(Watcher):
         self, http: httpx.AsyncClient, filters: dict, text: str, catalog: list[str]
     ) -> tuple[dict, Reply]:
         words = text.split()
+        filters = without_pending(filters)  # a new message: forget a wish waiting for its place
         if not self.gemini_key or words[0].lower() in ("add", "remove", "list"):
             return self.command(filters, words, catalog)
         if catalog and any(name_matches(c, text) for c in catalog):
@@ -107,32 +106,56 @@ class SpareEatWatcher(Watcher):
         if answer.kind == "list":
             return self.command(filters, ["list"], catalog)
         if answer.kind == "wish" and answer.wish is not None:
-            try:
-                place = await locate(http, answer.wish.get("near"))
-            except PlaceNotFound as exc:
-                return filters, Reply(
-                    f"📍 I couldn't find <b>{html.escape(exc.query)}</b> on the map. Try naming "
-                    "the place another way: a city, a neighbourhood and its city, or a street and "
-                    "its city (for example <i>הרצל, חיפה</i>)."
-                )
-            except GeocodeError as exc:
-                log.warning("openstreetmap: %s", exc)
-                return filters, Reply(
-                    "⚠️ I couldn't look up that place right now. Try again in a minute."
-                )
-            wish = to_wish(text, answer.wish, place)
-            if wish is not None and wish.narrow_enough:
-                return self.add_wish(filters, wish)
-            if wish is not None:
-                question = (
-                    "📍 Where? SpareEat has baskets all over Israel, so tell me a city or "
-                    "neighbourhood too, for example <i>" + html.escape(text) + " in Haifa</i>."
-                )
-            else:
-                question = "I didn't get that. Could you say it another way?"
-        else:
-            question = html.escape(answer.question or "I didn't get that.")
+            return self.wish_reply(filters, text, answer.wish)
+        question = html.escape(answer.question or "I didn't get that.")
         return filters, Reply(question + "\n\n" + spareeat_help(self.gemini_key))
+
+    def wish_reply(self, filters: dict, text: str, fields: dict) -> tuple[dict, Reply]:
+        """Save the wish, or keep it waiting for its place: a city to confirm, or a pin."""
+        wish = to_wish(text, fields)
+        if wish is None:
+            return filters, Reply("I didn't get that. Could you say it another way?")
+        near = fields.get("near") or {}
+        km = near.get("km") or 2
+
+        if not near:
+            if wish.keywords:  # a chain or a kind of food: fine anywhere in Israel
+                return self.add_wish(filters, wish)
+            pending = {"wish": dump([wish])[0], "name": None, "km": 2}
+            return {**filters, "pending": pending}, Reply(
+                "📍 Where? SpareEat has baskets all over Israel. Send me a pin "
+                f"({PIN_HOWTO}), or write it again with a city, for example "
+                f"<i>{html.escape(text)} in Haifa</i>."
+            )
+
+        name = str(near.get("name") or "").strip() or "that place"
+        if near.get("is_city") and (place := to_place(name, near["lat"], near["lon"], km)):
+            pending = {"wish": dump([wish])[0], "place": place.model_dump(mode="json")}
+            pid = wish_id(wish)
+            return {**filters, "pending": pending}, Reply(
+                f"📍 <b>{html.escape(name)}</b>? I'll look within {place.km:g} km of its centre.",
+                [[("✅ Yes", f"{self.name}:ok:{pid}"), ("✏️ No", f"{self.name}:no:{pid}")]],
+            )
+
+        # A neighbourhood or street: Gemini's coordinates can be kilometres off, so ask for a pin.
+        pending = {"wish": dump([wish])[0], "name": name, "km": km}
+        return {**filters, "pending": pending}, Reply(
+            f"📍 To find <b>{html.escape(name)}</b> exactly, send me a pin there ({PIN_HOWTO})."
+        )
+
+    def location(self, filters: dict, lat: float, lon: float) -> tuple[dict, Reply]:
+        """A location pin: the place for the wish that's waiting for one."""
+        pending = filters.get("pending")
+        if not pending:
+            return filters, Reply(
+                "📍 Got your pin, but I don't know what you want near it yet. Tell me first, "
+                "for example <i>bakeries near me under ₪30</i>, then send the pin."
+            )
+        place = to_place(pending.get("name") or "your pin", lat, lon, pending.get("km") or 2)
+        if place is None:
+            return filters, Reply("📍 That pin is outside Israel. Send one in Israel.")
+        wish = Wish.model_validate({**pending["wish"], "near": place})
+        return self.add_wish(without_pending(filters), wish)
 
     def add_wish(self, filters: dict, wish: Wish) -> tuple[dict, Reply]:
         wishes = [w for w in wishes_of(filters) if w.text.casefold() != wish.text.casefold()]
@@ -189,7 +212,20 @@ class SpareEatWatcher(Watcher):
         wishes = wishes_of(filters)
         notes: list[str] = []
 
-        if action == "rmw":
+        pending = filters.get("pending")
+        waiting = Wish.model_validate(pending["wish"]) if pending else None
+        if action in ("ok", "no") and (waiting is None or wish_id(waiting) != old_id):
+            notes.append("That question has expired. Send me the wish again.")
+        elif action == "ok" and pending.get("place"):
+            wish = Wish.model_validate({**pending["wish"], "near": pending["place"]})
+            return self.add_wish(without_pending(filters), wish)
+        elif action in ("ok", "no"):
+            pending = {"wish": pending["wish"], "name": None, "km": 2}
+            return {**filters, "pending": pending}, Reply(
+                f"OK. Send me a pin where you mean ({PIN_HOWTO}), or write the wish again "
+                "with the place and its city."
+            )
+        elif action == "rmw":
             kept = [w for w in wishes if wish_id(w) != old_id]
             if len(kept) < len(wishes):
                 notes.append("🗑 Removed that wish.")
@@ -244,6 +280,13 @@ def spareeat_help(ai: bool | str) -> str:
         "Send me a store name (part of the name is enough) or describe what you want, for "
         "example <i>bakeries in Haifa under ₪30, pickup after 6pm</i>. Tap ❌ to remove one."
     )
+
+
+PIN_HOWTO = "tap 📎 → Location and pick the spot"
+
+
+def without_pending(filters: dict) -> dict:
+    return {k: v for k, v in filters.items() if k != "pending"}
 
 
 def wishes_of(filters: dict) -> list[Wish]:

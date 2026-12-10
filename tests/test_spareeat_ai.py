@@ -1,7 +1,4 @@
-"""Wishes: Gemini turns a message into a filter, plain code matches baskets.
-
-Gemini and OpenStreetMap are faked.
-"""
+"""Wishes: Gemini turns a message into a filter, plain code matches baskets. Gemini is faked."""
 
 import json
 
@@ -11,7 +8,6 @@ import pytest
 from watchbot.commands import handle_update
 from watchbot.config import Settings
 from watchbot.gemini import GeminiError, ask_json
-from watchbot.geocode import GeocodeError, find_place
 from watchbot.runner import run_watchers
 from watchbot.watchers.spareeat import SpareEatWatcher, parse, wishes_of
 from watchbot.watchers.spareeat_ai import Place, Wish, describe, km_between, wish_matches
@@ -21,18 +17,27 @@ from .test_spareeat import SAMPLE, fake_api
 
 BAKERY = "מאפיות ובתי קפה"
 CARMEL = {"name": "מרכז הכרמל, חיפה", "lat": 32.806, "lon": 34.989, "km": 2}
-# What OpenStreetMap knows: query -> (lat, lon)
-PLACES = {"מרכז הכרמל, חיפה": (32.806, 34.989)}
-# Gemini's fields for "bakeries near Carmel Center under ₪40"
-CHEAP_CARMEL_BAKERIES = {
+CARMEL_PIN = (32.8002, 34.9834)  # where a user would drop a pin
+NO_PLACE = {
     "categories": [BAKERY],
     "keywords": [],
     "max_price": 40,
     "min_rating": None,
-    "near": {"query": "מרכז הכרמל, חיפה", "km": 2},
+    "near": None,
     "pickup_after": None,
     "pickup_before": None,
 }
+# Gemini's fields for "bakeries in Haifa up to 40 shekels"
+HAIFA_BAKERIES = {
+    **NO_PLACE,
+    "near": {"name": "Haifa", "is_city": True, "lat": 32.794, "lon": 34.9896, "km": 5},
+}
+# ... and for "bakeries near Carmel Center": its real guess, 10 km off (near Atlit)
+CARMEL_BAKERIES = {
+    **NO_PLACE,
+    "near": {"name": "מרכז הכרמל, חיפה", "is_city": False, "lat": 32.71, "lon": 34.99, "km": 2},
+}
+ROLADIN = {**NO_PLACE, "categories": [], "keywords": ["רולדין", "Roladin"]}
 
 
 def watcher(key: str = "gkey") -> SpareEatWatcher:
@@ -48,22 +53,10 @@ def watcher(key: str = "gkey") -> SpareEatWatcher:
     )
 
 
-def gemini_says(
-    answer: dict | None = None, status: int = 200, body=None, requests=None, osm_status=200
-):
-    """A fake Gemini that answers `answer` (as Gemini wraps it), or `status`/`body` as given.
-
-    OpenStreetMap requests get the places in PLACES (or `osm_status` if it isn't 200).
-    """
+def gemini_says(answer: dict | None = None, status: int = 200, body=None, requests=None):
+    """A fake Gemini that answers `answer` (as Gemini wraps it), or `status`/`body` as given."""
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.host == "nominatim.openstreetmap.org":
-            if osm_status != 200:
-                return httpx.Response(osm_status)
-            found = PLACES.get(request.url.params["q"])
-            return httpx.Response(
-                200, json=[{"lat": str(found[0]), "lon": str(found[1])}] if found else []
-            )
         if requests is not None:
             requests.append(request)
         if body is not None or status != 200:
@@ -75,6 +68,19 @@ def gemini_says(
         )
 
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def pin_message(update_id: int, uid: int, lat: float, lon: float) -> dict:
+    update = message(update_id, uid, "")
+    del update["message"]["text"]
+    update["message"]["location"] = {"latitude": lat, "longitude": lon}
+    return update
+
+
+def press(w: SpareEatWatcher, filters: dict, reply, label: str):
+    """Press the button labelled `label` on `reply`."""
+    data = next(d for row in reply.buttons for lab, d in row if lab == label)
+    return w.button(filters, data.removeprefix("spareeat:"), [])
 
 
 def answer(kind: str, store=None, wish=None, question=None) -> dict:
@@ -162,9 +168,8 @@ def test_bad_values_from_gemini_are_dropped():
 
 def test_describe():
     wish = Wish(text="t", categories=[BAKERY], max_price=30, near=CARMEL, pickup_after="18:00")
-    link = "https://www.openstreetmap.org/?mlat=32.80600&mlon=34.98900#map=15/32.80600/34.98900"
     assert describe(wish) == (
-        f'🥐 Bakeries & cafés · up to ₪30 · 📍 within 2 km of <a href="{link}">מרכז הכרמל, חיפה</a>'
+        "🥐 Bakeries & cafés · up to ₪30 · 📍 within 2 km of מרכז הכרמל, חיפה"
         " · 🕒 pickup after 18:00"
     )
 
@@ -172,80 +177,106 @@ def test_describe():
 # ---- messages -------------------------------------------------------------------------------
 
 
-async def test_a_description_becomes_a_wish():
+async def test_a_city_is_confirmed_with_a_button():
     w = watcher()
-    text = "bakeries near Carmel Center up to 40 shekels"
-    async with gemini_says(answer("wish", wish=CHEAP_CARMEL_BAKERIES)) as http:
+    text = "bakeries in Haifa up to 40 shekels"
+    async with gemini_says(answer("wish", wish=HAIFA_BAKERIES)) as http:
         filters, reply = await w.text(http, {"stores": ["טיבי"]}, text, [])
-    assert filters["stores"] == ["טיבי"]  # kept
-    (wish,) = wishes_of(filters)
-    assert wish.text == text and wish.max_price == 40
-    assert wish.near == Place(name="מרכז הכרמל, חיפה", lat=32.806, lon=34.989, km=2)
-    assert "Got it" in reply.text and "within 2 km of <a href=" in reply.text
-    assert reply.buttons[-1][0][0] == "❌ Wish 1"
+    assert wishes_of(filters) == []  # not yet: waiting for ✅
+    assert "<b>Haifa</b>? I'll look within 5 km of its centre" in reply.text
+    assert [label for label, _ in reply.buttons[0]] == ["✅ Yes", "✏️ No"]
     assert json.loads(json.dumps(filters)) == filters  # saved in users.json as is
 
-    meron = parse(SAMPLE)[1]
-    assert w.matches(meron, filters)
-    assert not w.matches(parse(SAMPLE)[0], filters)
+    filters, reply = press(w, filters, reply, "✅ Yes")
+    assert filters["stores"] == ["טיבי"] and "pending" not in filters
+    (wish,) = wishes_of(filters)
+    assert wish.text == text and wish.max_price == 40
+    assert wish.near == Place(name="Haifa", lat=32.794, lon=34.9896, km=5)
+    assert "Got it" in reply.text and "within 5 km of Haifa" in reply.text
+
+    leket, meron, _ = parse(SAMPLE)
+    assert w.matches(meron, filters) and not w.matches(leket, filters)  # leket: a greengrocer
+
+
+async def test_a_wrong_city_then_a_pin():
+    w = watcher()
+    async with gemini_says(answer("wish", wish=HAIFA_BAKERIES)) as http:
+        filters, reply = await w.text(http, {}, "bakeries in Haifa up to 40 shekels", [])
+    filters, reply = press(w, filters, reply, "✏️ No")
+    assert wishes_of(filters) == [] and "Send me a pin" in reply.text
+
+    filters, reply = w.location(filters, *CARMEL_PIN)
+    (wish,) = wishes_of(filters)
+    assert wish.near == Place(name="your pin", lat=CARMEL_PIN[0], lon=CARMEL_PIN[1], km=2)
+    assert "within 2 km of your pin" in reply.text
+
+
+async def test_a_neighbourhood_asks_for_a_pin_instead_of_trusting_gemini():
+    w = watcher()
+    async with gemini_says(answer("wish", wish=CARMEL_BAKERIES)) as http:
+        filters, reply = await w.text(http, {}, "bakeries near Carmel Center", [])
+    assert wishes_of(filters) == [] and reply.buttons is None
+    assert "To find <b>מרכז הכרמל, חיפה</b> exactly, send me a pin there" in reply.text
+
+    filters, reply = w.location(filters, *CARMEL_PIN)
+    (wish,) = wishes_of(filters)
+    assert (wish.near.lat, wish.near.lon) == CARMEL_PIN  # the pin, not Gemini's guess
+    assert wish.near.name == "מרכז הכרמל, חיפה" and wish.near.km == 2
+    assert w.matches(parse(SAMPLE)[1], filters)  # Meron, at Carmel Center
+
+
+async def test_no_place_asks_where_and_a_pin_answers():
+    w = watcher()
+    async with gemini_says(answer("wish", wish=NO_PLACE)) as http:
+        filters, reply = await w.text(http, {}, "cheap bakeries near me", [])
+    assert wishes_of(filters) == [] and "Where?" in reply.text
+    filters, reply = w.location(filters, *CARMEL_PIN)
+    assert len(wishes_of(filters)) == 1 and "Got it" in reply.text
+
+
+async def test_a_chain_needs_no_place():
+    async with gemini_says(answer("wish", wish=ROLADIN)) as http:
+        filters, reply = await watcher().text(http, {}, "roladin", [])
+    (wish,) = wishes_of(filters)
+    assert wish.keywords == ["רולדין", "Roladin"] and wish.near is None
+    assert "Got it" in reply.text
+
+
+async def test_a_new_message_drops_the_waiting_wish():
+    w = watcher()
+    async with gemini_says(answer("wish", wish=HAIFA_BAKERIES)) as http:
+        filters, old = await w.text(http, {}, "bakeries in Haifa", [])
+    async with gemini_says(answer("store", store="Tibi")) as http:
+        filters, _ = await w.text(http, filters, "Tibi please", [])
+    assert "pending" not in filters
+
+    filters, reply = press(w, filters, old, "✅ Yes")  # the old question's button
+    assert wishes_of(filters) == [] and "expired" in reply.text
+    filters, reply = w.location(filters, *CARMEL_PIN)
+    assert wishes_of(filters) == [] and "don't know what you want" in reply.text
+
+
+async def test_a_pin_outside_israel():
+    w = watcher()
+    async with gemini_says(answer("wish", wish=CARMEL_BAKERIES)) as http:
+        filters, _ = await w.text(http, {}, "bakeries near Carmel Center", [])
+    filters, reply = w.location(filters, 48.85, 2.35)  # Paris
+    assert wishes_of(filters) == [] and "outside Israel" in reply.text
+    filters, _ = w.location(filters, *CARMEL_PIN)  # still waiting: a second pin works
+    assert len(wishes_of(filters)) == 1
 
 
 async def test_same_wish_twice_replaces_it_and_button_removes_it():
     w = watcher()
-    async with gemini_says(answer("wish", wish=CHEAP_CARMEL_BAKERIES)) as http:
-        filters, _ = await w.text(http, {}, "bakeries in carmel", [])
-        filters, reply = await w.text(http, filters, "Bakeries in Carmel", [])
+    async with gemini_says(answer("wish", wish=ROLADIN)) as http:
+        filters, _ = await w.text(http, {}, "roladin", [])
+        filters, reply = await w.text(http, filters, "Roladin", [])
     assert len(wishes_of(filters)) == 1
 
     remove = reply.buttons[-1][0][1].removeprefix("spareeat:")
     assert len(remove.encode()) <= 64 - len("spareeat:")
     filters, reply = w.button(filters, remove, [])
     assert wishes_of(filters) == [] and "Removed that wish" in reply.text
-
-
-async def test_a_wish_without_a_place_asks_where():
-    w = watcher()
-    everywhere = {**CHEAP_CARMEL_BAKERIES, "near": None}
-    async with gemini_says(answer("wish", wish=everywhere)) as http:
-        filters, reply = await w.text(http, {}, "cheap bakeries", [])
-    assert filters == {} and "Where?" in reply.text
-
-
-async def test_place_not_on_the_map():
-    nowhere = {**CHEAP_CARMEL_BAKERIES, "near": {"query": "שכונה שלא קיימת, חיפה", "km": 2}}
-    async with gemini_says(answer("wish", wish=nowhere)) as http:
-        filters, reply = await watcher().text(http, {}, "bakeries in the made-up place", [])
-    assert filters == {}
-    assert "couldn't find <b>שכונה שלא קיימת, חיפה</b> on the map" in reply.text
-
-
-async def test_map_search_down():
-    async with gemini_says(answer("wish", wish=CHEAP_CARMEL_BAKERIES), osm_status=503) as http:
-        filters, reply = await watcher().text(http, {}, "bakeries near the carmel", [])
-    assert filters == {} and "couldn't look up that place" in reply.text
-
-
-async def test_find_place_identifies_the_app_and_searches_israel_only():
-    requests = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(200, json=[{"lat": "32.8", "lon": "34.98", "display_name": "x"}])
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        assert await find_place(http, "מרכז הכרמל, חיפה") == (32.8, 34.98)
-    (req,) = requests
-    assert req.headers["User-Agent"] == "watchbot-telegram-bot/0.1"  # required by OSM's policy
-    assert req.url.params["countrycodes"] == "il" and req.url.params["limit"] == "1"
-
-
-async def test_find_place_bad_response():
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"error": "?"})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        with pytest.raises(GeocodeError):
-            await find_place(http, "x")
 
 
 async def test_store_name_from_gemini_is_added():
@@ -292,14 +323,22 @@ async def test_without_a_key_messages_are_store_names():
     assert "describe" not in reply.text
 
 
-async def test_plain_message_goes_through_gemini(ctx):
+async def test_messages_and_pins_reach_the_watcher(ctx):
     ctx.watchers = {"spareeat": watcher()}
-    async with gemini_says(answer("wish", wish=CHEAP_CARMEL_BAKERIES)) as http:
+    async with gemini_says(answer("wish", wish=CARMEL_BAKERIES)) as http:
         ctx.http = http
-        await handle_update(ctx, message(1, ADMIN, "bakeries near the Carmel"))
-        await handle_update(ctx, message(2, ADMIN, "/spareeat cheap bakeries near the Carmel"))
-    assert len(ctx.state.subscriptions[ADMIN]["spareeat"]["wishes"]) == 2
-    assert all("Got it" in text for text in ctx.tg.to(ADMIN))
+        await handle_update(ctx, message(1, ADMIN, "bakeries near Carmel Center"))
+        await handle_update(ctx, pin_message(2, ADMIN, *CARMEL_PIN))
+        await handle_update(ctx, message(3, ADMIN, "/spareeat cheap bakeries near the Carmel"))
+    assert len(ctx.state.subscriptions[ADMIN]["spareeat"]["wishes"]) == 1
+    asked, saved, asked_again = ctx.tg.to(ADMIN)
+    assert "send me a pin" in asked and "Got it" in saved and "send me a pin" in asked_again
+
+
+async def test_a_pin_from_a_stranger_is_refused(ctx):
+    ctx.watchers = {"spareeat": watcher()}
+    await handle_update(ctx, pin_message(1, 42, *CARMEL_PIN))
+    assert ctx.state.subscriptions == {} and "private bot" in ctx.tg.to(42)[0]
 
 
 async def test_wish_alert_end_to_end(ctx):

@@ -3,10 +3,12 @@
 "bakeries in Haifa under ₪30, pickup after 6pm" -> Wish(categories=["מאפיות ובתי קפה"],
     max_price=30, near=Place("Haifa", ...), pickup_after="18:00")
 
-Gemini is asked once, when the user sends the message. It names the place but doesn't give
-coordinates (it guesses them from memory, sometimes kilometres off): OpenStreetMap finds the
-place instead. Checking baskets against a wish is plain code (wish_matches), so the scheduled job
-never calls Gemini.
+Gemini is asked once, when the user sends the message. Checking baskets against a wish is plain
+code (wish_matches), so the scheduled job never calls Gemini.
+
+Places: Gemini guesses coordinates from memory, often 1-3 km off and sometimes 10. That's fine for
+a city (5 km radius), which the user confirms with a button; for a neighbourhood or street the
+bot asks for a Telegram location pin instead (see SpareEatWatcher).
 """
 
 import html
@@ -18,7 +20,6 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from ..gemini import GeminiError, ask_json
-from ..geocode import find_place, map_link
 
 # SpareEat's store types ("Type" in the API), with a label for the bot's messages.
 # A type missing here can't be picked by category, but keywords and the other filters still work.
@@ -107,10 +108,11 @@ exactly as written, without words like "add".
   - max_price: in shekels, or null.
   - min_rating: 0-5, or null. "Good"/"well rated" means 4.3.
   - near: the place the user named (a city, neighbourhood or street in Israel), or null if no \
-place was named; never guess a place, and "near me" is not a place. "query": a search for \
-OpenStreetMap, in Hebrew: the place, then its city, without words like "רחוב" or "שכונת" \
-("מרכז הכרמל, חיפה", "הרצל, חיפה", "פלורנטין, תל אביב", "חיפה"). "km": a radius, 1-2 for a \
-street, 2-3 for a neighbourhood, 5 for a city, more if the user asked.
+place was named; never guess a place, and "near me" is not a place. "name": the place in the \
+user's language, with its city if it isn't one ("Haifa", "מרכז הכרמל, חיפה"). "is_city": true \
+for a whole city or town, false for a neighbourhood, street or landmark. "lat", "lon": its \
+centre. "km": a radius, 5 for a city, 2 for a neighbourhood, 1 for a street, or what the user \
+asked for.
   - pickup_after / pickup_before: "HH:MM", 24-hour, or null. "Evening" means after 17:00, \
 "morning" before 12:00.
 - kind "list": the user asks what they're subscribed to.
@@ -147,10 +149,13 @@ SCHEMA = {
                                 {
                                     "type": "object",
                                     "properties": {
-                                        "query": {"type": "string"},
+                                        "name": {"type": "string"},
+                                        "is_city": {"type": "boolean"},
+                                        "lat": {"type": "number"},
+                                        "lon": {"type": "number"},
                                         "km": {"type": "number"},
                                     },
-                                    "required": ["query", "km"],
+                                    "required": ["name", "is_city", "lat", "lon", "km"],
                                 },
                             ]
                         },
@@ -187,35 +192,18 @@ async def interpret(http: httpx.AsyncClient, api_key: str, model: str, text: str
         raise GeminiError(f"unexpected answer: {exc.errors()[0]['msg']}") from None
 
 
-class PlaceNotFound(Exception):
-    """OpenStreetMap has no place in Israel by this name."""
-
-    def __init__(self, query: str) -> None:
-        super().__init__(query)
-        self.query = query
-
-
-async def locate(http: httpx.AsyncClient, near: dict | None) -> Place | None:
-    """The Place for Gemini's `near` ({"query", "km"}), found on OpenStreetMap.
-
-    Raises PlaceNotFound, or GeocodeError if OpenStreetMap can't be asked right now.
-    """
-    if not near or not str(near.get("query") or "").strip():
+def to_wish(text: str, fields: dict) -> Wish | None:
+    """A Wish from Gemini's fields, without the place (the bot sets it once it's sure of it)."""
+    try:
+        return Wish.model_validate({**fields, "near": None, "text": text[:200]})
+    except ValidationError:
         return None
-    query = str(near["query"]).strip()
-    found = await find_place(http, query)
-    if found is None:
-        raise PlaceNotFound(query)
-    try:
-        return Place(name=query, lat=found[0], lon=found[1], km=float(near.get("km") or 5))
-    except (ValidationError, ValueError):
-        raise PlaceNotFound(query) from None  # e.g. matched something outside our bounds
 
 
-def to_wish(text: str, fields: dict, place: Place | None) -> Wish | None:
-    """A Wish from Gemini's fields and the place found for them; None if they don't make sense."""
+def to_place(name: str, lat: float, lon: float, km: float) -> Place | None:
+    """A Place, or None if it's outside Israel."""
     try:
-        return Wish.model_validate({**fields, "near": place, "text": text[:200]})
+        return Place(name=name, lat=lat, lon=lon, km=km)
     except ValidationError:
         return None
 
@@ -273,9 +261,8 @@ def describe(wish: Wish) -> str:
         parts.append(f"up to ₪{wish.max_price:g}")
     if wish.min_rating is not None:
         parts.append(f"⭐ {wish.min_rating:g}+")
-    if (near := wish.near) is not None:
-        place = f'<a href="{map_link(near.lat, near.lon)}">{html.escape(near.name)}</a>'
-        parts.append(f"📍 within {near.km:g} km of {place}")
+    if wish.near is not None:
+        parts.append(f"📍 within {wish.near.km:g} km of {html.escape(wish.near.name)}")
     if wish.pickup_after and wish.pickup_before:
         parts.append(f"🕒 pickup between {wish.pickup_after} and {wish.pickup_before}")
     elif wish.pickup_after:
