@@ -38,10 +38,13 @@ async def on_message(ctx: Context, msg: dict) -> None:
         await ctx.tg.send_message(uid, "⛔ Admins only.")
         return
     if watcher := ctx.watchers.get(cmd.removeprefix("/")):
-        await cmd_watcher(ctx, uid, watcher, args)
+        if args:
+            await cmd_text(ctx, uid, watcher, " ".join(args))
+        else:
+            await cmd_watcher(ctx, uid, watcher, args)
         return
     if parts and not cmd.startswith("/") and (watcher := text_watcher(ctx)):
-        await cmd_watcher(ctx, uid, watcher, parts)  # a plain message, e.g. a store name
+        await cmd_text(ctx, uid, watcher, " ".join(parts))  # e.g. a store name or a wish
         return
     handler = USER_COMMANDS.get(cmd) or ADMIN_COMMANDS.get(cmd) or cmd_help
     await handler(ctx, uid, args)
@@ -160,6 +163,15 @@ async def cmd_watcher(ctx: Context, uid: int, watcher: Watcher, args: list[str])
     subs = ctx.state.subscriptions.setdefault(uid, {})
     filters, reply = watcher.command(
         dict(subs.get(watcher.name, {})), args, ctx.state.catalogs.get(watcher.name, [])
+    )
+    subs[watcher.name] = filters
+    await ctx.tg.send_message(uid, reply.text, reply.buttons)
+
+
+async def cmd_text(ctx: Context, uid: int, watcher: Watcher, text: str) -> None:
+    subs = ctx.state.subscriptions.setdefault(uid, {})
+    filters, reply = await watcher.text(
+        ctx.http, dict(subs.get(watcher.name, {})), text, ctx.state.catalogs.get(watcher.name, [])
     )
     subs[watcher.name] = filters
     await ctx.tg.send_message(uid, reply.text, reply.buttons)

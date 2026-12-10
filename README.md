@@ -2,7 +2,8 @@
 
 A private Telegram bot that polls data sources on a schedule from GitHub Actions and notifies approved users.
 
-- **Watchers:** `spareeat` (alerts when your favourite stores have a basket); `yad2` is planned.
+- **Watchers:** `spareeat` (alerts when your favourite stores have a basket); `yad2` is planned. With a Gemini key, users can also describe what they want, for example *bakeries in Haifa under ₪30*.
+- **AI (optional):** Gemini turns such a message into a filter once, when it arrives. Checking baskets against it is plain code, so the scheduled job never calls Gemini. See [watchbot/watchers/spareeat_ai.py](watchbot/watchers/spareeat_ai.py).
 - **How it runs:** in two parts.
   - **Replies (instant):** Telegram sends each message to a serverless function on Vercel ([api/telegram.py](api/telegram.py)). It runs only when a message arrives, then saves `users.json` in a private repo.
   - **Checks (every ~10 minutes):** a GitHub Actions job runs each watcher that's due, sends the alerts and saves `state.json` in the same private repo.
@@ -17,6 +18,7 @@ uv run pytest
 uv run python -m watchbot run-once --state-dir state             # real run, state files in ./state
 uv run python -m watchbot run-once --state-dir state --dry-run   # print instead of sending
 uv run python -m watchbot run-once --only spareeat --force       # run one watcher now
+uv run scripts/try_gemini.py "bakeries in Haifa under 30"       # see what Gemini makes of a message
 ```
 
 ## One-time setup
@@ -30,7 +32,7 @@ uv run python -m watchbot run-once --only spareeat --force       # run one watch
 6. **Webhook secret:** run `openssl rand -hex 32`. Put the result in `.env` as `WEBHOOK_SECRET`.
 7. **Vercel:**
    1. Sign up at vercel.com with GitHub, then Add New → Project → import `watchbot`. Keep the default settings.
-   2. In the project, go to Settings → Environment Variables. Add `TELEGRAM_TOKEN`, `ADMIN_IDS`, `SPAREEAT_EMAIL`, `SPAREEAT_PASSWORD`, `STATE_REPO_TOKEN`, `WEBHOOK_SECRET`, and `STATE_REPO` (`<your GitHub user>/watchbot-state`).
+   2. In the project, go to Settings → Environment Variables. Add `TELEGRAM_TOKEN`, `ADMIN_IDS`, `SPAREEAT_EMAIL`, `SPAREEAT_PASSWORD`, `STATE_REPO_TOKEN`, `WEBHOOK_SECRET`, and `STATE_REPO` (`<your GitHub user>/watchbot-state`). Optional: `GEMINI_API_KEY` (free, from aistudio.google.com → Get API key) lets users describe what they want. Only Vercel needs it, not GitHub.
    3. Deployments → the latest one → ⋯ → Redeploy, so it gets the variables.
    4. Open `https://<project>.vercel.app/api/telegram` in a browser. It must show "watchbot webhook is running".
 8. **Connect Telegram to Vercel:** run `uv run python -m watchbot set-webhook https://<project>.vercel.app/api/telegram`.

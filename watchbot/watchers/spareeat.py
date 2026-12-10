@@ -4,17 +4,36 @@ The API was taken from the Android app (v10.4, spareeat.com.spareeat):
   POST api/Users/Login              {"Email", "Password"}  -> {"Token", "Message"}
   POST api/Search/GetSearchResults  {"Token", ...}         -> {"Results": [shop...], "TotalResults"}
 A shop has a basket on offer when ProductId > 0 and ItemsLeft > 0 (same rule as the app).
+
+Users pick favourite stores by name, and, with a Gemini key, can also describe what they want
+("bakeries in Haifa under ₪30"): see spareeat_ai.py.
 """
 
 import hashlib
 import html
+import json
+import logging
 from difflib import SequenceMatcher
 from typing import Any
 
 import httpx
 
 from ..config import Settings
+from ..gemini import GeminiError
+from ..geocode import GeocodeError
 from .base import Buttons, Item, Reply, Watcher
+from .spareeat_ai import (
+    MAX_WISHES,
+    PlaceNotFound,
+    Wish,
+    describe,
+    interpret,
+    locate,
+    to_wish,
+    wish_matches,
+)
+
+log = logging.getLogger(__name__)
 
 BASE_URL = "https://api.spareeat.com/"
 
@@ -35,6 +54,14 @@ class SpareEatWatcher(Watcher):
     def __init__(self, settings: Settings) -> None:
         self.email = settings.spareeat_email
         self.password = settings.spareeat_password
+        self.gemini_key = settings.gemini_api_key
+        self.gemini_model = settings.gemini_model
+        if self.gemini_key:
+            self.intro = (
+                "🧺 Tell me which baskets you want: a store name (for example <i>טיבי</i>) or "
+                "a description (for example <i>bakeries in Haifa under ₪30, pickup after 6pm</i>)."
+                " I'll message you when one is available."
+            )
 
     # ---- fetching ---------------------------------------------------------------------------
 
@@ -48,8 +75,74 @@ class SpareEatWatcher(Watcher):
         return {}  # one search returns every store; favourites are matched locally
 
     def matches(self, item: Item, filters: dict) -> bool:
-        # No favourites = no alerts: hundreds of stores have baskets at any moment.
-        return any(store_matches(item.data, s) for s in filters.get("stores", []))
+        # No favourites or wishes = no alerts: hundreds of stores have baskets at any moment.
+        return any(store_matches(item.data, s) for s in filters.get("stores", [])) or any(
+            wish_matches(item.data, w) for w in wishes_of(filters)
+        )
+
+    # ---- plain messages: a store name, or a wish Gemini turns into a filter ------------------
+
+    async def text(
+        self, http: httpx.AsyncClient, filters: dict, text: str, catalog: list[str]
+    ) -> tuple[dict, Reply]:
+        words = text.split()
+        if not self.gemini_key or words[0].lower() in ("add", "remove", "list"):
+            return self.command(filters, words, catalog)
+        if catalog and any(name_matches(c, text) for c in catalog):
+            return self.command(filters, ["add", *words], catalog)  # a known store: no AI needed
+
+        try:
+            answer = await interpret(http, self.gemini_key, self.gemini_model, text)
+        except GeminiError as exc:
+            log.warning("gemini: %s", exc)
+            if len(words) <= 3:  # probably a store name SpareEat doesn't list right now
+                return self.command(filters, ["add", *words], catalog)
+            return filters, Reply(
+                "⚠️ I couldn't understand that right now. Try again in a minute, or send just "
+                "a store name."
+            )
+
+        if answer.kind == "store" and answer.store:
+            return self.command(filters, ["add", *answer.store.split()], catalog)
+        if answer.kind == "list":
+            return self.command(filters, ["list"], catalog)
+        if answer.kind == "wish" and answer.wish is not None:
+            try:
+                place = await locate(http, answer.wish.get("near"))
+            except PlaceNotFound as exc:
+                return filters, Reply(
+                    f"📍 I couldn't find <b>{html.escape(exc.query)}</b> on the map. Try naming "
+                    "the place another way: a city, a neighbourhood and its city, or a street and "
+                    "its city (for example <i>הרצל, חיפה</i>)."
+                )
+            except GeocodeError as exc:
+                log.warning("openstreetmap: %s", exc)
+                return filters, Reply(
+                    "⚠️ I couldn't look up that place right now. Try again in a minute."
+                )
+            wish = to_wish(text, answer.wish, place)
+            if wish is not None and wish.narrow_enough:
+                return self.add_wish(filters, wish)
+            if wish is not None:
+                question = (
+                    "📍 Where? SpareEat has baskets all over Israel, so tell me a city or "
+                    "neighbourhood too, for example <i>" + html.escape(text) + " in Haifa</i>."
+                )
+            else:
+                question = "I didn't get that. Could you say it another way?"
+        else:
+            question = html.escape(answer.question or "I didn't get that.")
+        return filters, Reply(question + "\n\n" + spareeat_help(self.gemini_key))
+
+    def add_wish(self, filters: dict, wish: Wish) -> tuple[dict, Reply]:
+        wishes = [w for w in wishes_of(filters) if w.text.casefold() != wish.text.casefold()]
+        stores = list(filters.get("stores", []))
+        if len(wishes) >= MAX_WISHES:
+            note = f"You have {MAX_WISHES} wishes already. Tap ❌ to remove one first."
+            return filters, self.view(stores, wishes, [note], [])
+        wishes.append(wish)
+        note = f"✨ Got it. I'll message you about baskets like this:\n{describe(wish)}"
+        return {**filters, "wishes": dump(wishes)}, self.view(stores, wishes, [note], [])
 
     # ---- /spareeat command and its buttons ----------------------------------------------------
 
@@ -84,18 +177,25 @@ class SpareEatWatcher(Watcher):
             )
             stores = kept
         elif action != "list":
-            return filters, self.view(stores, [], [])
+            return filters, self.view(stores, wishes_of(filters), [], [])
 
-        return {**filters, "stores": stores}, self.view(stores, notes, fixes)
+        return {**filters, "stores": stores}, self.view(stores, wishes_of(filters), notes, fixes)
 
     def button(self, filters: dict, data: str, catalog: list[str]) -> tuple[dict, Reply]:
         stores: list[str] = list(filters.get("stores", []))
         action, _, ids = data.partition(":")
         old_id, _, new_id = ids.partition(":")
         old = next((s for s in stores if short_id(s) == old_id), None)
+        wishes = wishes_of(filters)
         notes: list[str] = []
 
-        if action == "rm":
+        if action == "rmw":
+            kept = [w for w in wishes if wish_id(w) != old_id]
+            if len(kept) < len(wishes):
+                notes.append("🗑 Removed that wish.")
+            wishes = kept
+            filters = {**filters, "wishes": dump(wishes)}
+        elif action == "rm":
             if old is not None:
                 stores.remove(old)
                 notes.append(f"🗑 Removed <b>{html.escape(old)}</b>.")
@@ -107,21 +207,62 @@ class SpareEatWatcher(Watcher):
                     stores.append(new)
                 notes.append(f"⭐ Changed to <b>{html.escape(new)}</b>.")
 
-        return {**filters, "stores": stores}, self.view(stores, notes, [])
+        return {**filters, "stores": stores}, self.view(stores, wishes, notes, [])
 
-    def view(self, stores: list[str], notes: list[str], extra: Buttons) -> Reply:
-        """The user's store list, with a ❌ button per store."""
-        listing = (
-            "<b>Your stores:</b>\n" + "\n".join(f"• {html.escape(s)}" for s in stores)
-            if stores
-            else "You have no favourite stores yet, so no alerts."
-        )
-        text = "\n\n".join([*notes, listing, SPAREEAT_HELP])
+    def view(
+        self, stores: list[str], wishes: list[Wish], notes: list[str], extra: Buttons
+    ) -> Reply:
+        """The user's stores and wishes, with a ❌ button for each."""
+        sections = []
+        if stores:
+            sections.append(
+                "<b>Your stores:</b>\n" + "\n".join(f"• {html.escape(s)}" for s in stores)
+            )
+        if wishes:
+            sections.append(
+                "<b>Your wishes:</b>\n"
+                + "\n".join(f"{i}. {describe(w)}" for i, w in enumerate(wishes, 1))
+            )
+        if not sections:
+            sections.append(
+                "You have no favourite stores yet, so no alerts."
+                if not self.gemini_key
+                else "You have no stores or wishes yet, so no alerts."
+            )
+        text = "\n\n".join([*notes, *sections, spareeat_help(self.gemini_key)])
         buttons = extra + [[(f"❌ {s}", f"{self.name}:rm:{short_id(s)}")] for s in stores]
+        buttons += [
+            [(f"❌ Wish {i}", f"{self.name}:rmw:{wish_id(w)}")] for i, w in enumerate(wishes, 1)
+        ]
         return Reply(text, buttons or None)
 
 
-SPAREEAT_HELP = "Send me a store name to add it (part of the name is enough). Tap ❌ to remove one."
+def spareeat_help(ai: bool | str) -> str:
+    if not ai:
+        return "Send me a store name to add it (part of the name is enough). Tap ❌ to remove one."
+    return (
+        "Send me a store name (part of the name is enough) or describe what you want, for "
+        "example <i>bakeries in Haifa under ₪30, pickup after 6pm</i>. Tap ❌ to remove one."
+    )
+
+
+def wishes_of(filters: dict) -> list[Wish]:
+    """The user's saved wishes. One that no longer loads (an old format) is skipped."""
+    wishes = []
+    for raw in filters.get("wishes", []):
+        try:
+            wishes.append(Wish.model_validate(raw))
+        except ValueError:
+            log.warning("skipping a saved wish that doesn't load")
+    return wishes
+
+
+def dump(wishes: list[Wish]) -> list[dict]:
+    return [w.model_dump(mode="json", exclude_defaults=True) for w in wishes]
+
+
+def wish_id(wish: Wish) -> str:
+    return short_id(json.dumps(wish.model_dump(mode="json"), sort_keys=True, ensure_ascii=False))
 
 
 # ---- API calls ------------------------------------------------------------------------------
