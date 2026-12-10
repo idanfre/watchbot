@@ -1,7 +1,8 @@
 name: watchbot
 
 on:
-  # The schedule runs on the server (scripts/server-run.sh). Running both would clash on state.json.
+  schedule:
+    - cron: "*/10 * * * *"
   workflow_dispatch: {}
 
 # Never let two runs overlap: they'd overwrite each other's state.
