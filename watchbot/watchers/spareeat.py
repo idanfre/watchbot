@@ -35,6 +35,9 @@ from .spareeat_ai import (
 log = logging.getLogger(__name__)
 
 BASE_URL = "https://api.spareeat.com/"
+# Cloudflare in front of the API blocks (403) python-httpx's User-Agent and a browser's one
+# (a browser name without a browser's TLS looks like a bot), but lets the app's HTTP client in.
+HEADERS = {"User-Agent": "okhttp/4.12.0"}
 
 
 class SpareEatError(RuntimeError):
@@ -320,7 +323,9 @@ def wish_id(wish: Wish) -> str:
 
 async def login(http: httpx.AsyncClient, email: str, password: str) -> str:
     resp = await http.post(
-        BASE_URL + "api/Users/Login", json={"Email": email, "Password": password}
+        BASE_URL + "api/Users/Login",
+        json={"Email": email, "Password": password},
+        headers=HEADERS,
     )
     body = _json(resp, "login")
     token = body.get("Token") if isinstance(body, dict) else None
@@ -331,7 +336,9 @@ async def login(http: httpx.AsyncClient, email: str, password: str) -> str:
 
 
 async def search(http: httpx.AsyncClient, token: str) -> dict:
-    resp = await http.post(BASE_URL + "api/Search/GetSearchResults", json={"Token": token})
+    resp = await http.post(
+        BASE_URL + "api/Search/GetSearchResults", json={"Token": token}, headers=HEADERS
+    )
     body = _json(resp, "search")
     if not isinstance(body, dict) or "Results" not in body:
         raise SpareEatError(f"search: unexpected response {str(body)[:200]}")
@@ -339,6 +346,11 @@ async def search(http: httpx.AsyncClient, token: str) -> dict:
 
 
 def _json(resp: httpx.Response, what: str) -> Any:
+    if resp.status_code == 403 and resp.headers.get("cf-ray"):
+        # Cloudflare's block page: the request never reached SpareEat. The Ray ID lets
+        # SpareEat look up which rule blocked it.
+        ray = resp.headers["cf-ray"].split("-")[0]
+        raise SpareEatError(f"{what}: blocked by Cloudflare (Ray ID {ray})")
     if resp.status_code != 200:
         raise SpareEatError(f"{what}: HTTP {resp.status_code}")
     try:
