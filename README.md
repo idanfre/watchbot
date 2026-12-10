@@ -6,7 +6,7 @@ A private Telegram bot that polls data sources on a schedule from GitHub Actions
 - **AI (optional):** Gemini turns such a message into a filter once, when it arrives. Checking baskets against it is plain code, so the scheduled job never calls Gemini. See [watchbot/watchers/spareeat_ai.py](watchbot/watchers/spareeat_ai.py).
 - **How it runs:** in two parts.
   - **Replies (instant):** Telegram sends each message to a serverless function on Vercel ([api/telegram.py](api/telegram.py)). It runs only when a message arrives, then saves `users.json` in a private repo.
-  - **Checks (every ~10 minutes):** a GitHub Actions job runs each watcher that's due, sends the alerts and saves `state.json` in the same private repo.
+  - **Checks (every 10 minutes):** cron-job.org starts a GitHub Actions job, which runs each watcher that's due, sends the alerts and saves `state.json` in the same private repo. GitHub's own schedule runs late and skips runs, so it's only a backup.
 - **State:** two files, each written by only one part, so they never overwrite each other's changes.
   - `users.json`: users, access requests and their stores. Written by the webhook.
   - `state.json`: alerts already sent, watcher status and store names. Written by the job.
@@ -37,6 +37,14 @@ uv run scripts/try_gemini.py "bakeries in Haifa under 30"       # see what Gemin
    4. Open `https://<project>.vercel.app/api/telegram` in a browser. It must show "watchbot webhook is running".
 8. **Connect Telegram to Vercel:** run `uv run python -m watchbot set-webhook https://<project>.vercel.app/api/telegram`.
 9. **First run:** push the code, then go to Actions → watchbot → Run workflow. Send `/start` to your bot. It replies at once.
+10. **On-time checks (free, no card):**
+    1. **Token:** in GitHub, go to Settings → Developer settings → Fine-grained tokens → Generate new token. Give access only to `watchbot`, with Actions: Read and write. Pick the longest expiry and note the date: runs stop when it expires.
+    2. **Cron job:** sign up at cron-job.org, then Create cronjob:
+       - URL: `https://api.github.com/repos/<your GitHub user>/watchbot/actions/workflows/run.yml/dispatches`
+       - Schedule: every 10 minutes.
+       - Advanced → Request method: `POST`. Headers: `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `User-Agent: watchbot-cron`. Request body: `{"ref":"main"}`.
+       - Notifications: turn on "execution of the cronjob fails", so you hear when the token expires.
+    3. Click Test run. It should answer `204`, and a new run appears under Actions.
 
 ## Adding a watcher
 Subclass `Watcher` in `watchbot/watchers/`:
