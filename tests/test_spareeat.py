@@ -28,6 +28,7 @@ def watcher() -> SpareEatWatcher:
 
 def fake_api(search_body=SAMPLE, login_body=None, calls=None) -> httpx.AsyncClient:
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["User-Agent"].startswith("okhttp/")  # else Cloudflare says 403
         if calls is not None:
             calls.append((request.url.path, json.loads(request.content)))
         if request.url.path.endswith("/Login"):
@@ -149,6 +150,15 @@ async def test_bad_login_raises():
     async with fake_api(login_body={"Token": None, "Message": "wrong password"}) as http:
         with pytest.raises(SpareEatError, match="wrong password"):
             await login(http, "a@b.c", "nope")
+
+
+async def test_cloudflare_block_names_the_ray_id():
+    def blocked(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, headers={"cf-ray": "a67b7f1ce99a2ec2-TLV"}, text="<html>")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(blocked)) as http:
+        with pytest.raises(SpareEatError, match=r"blocked by Cloudflare \(Ray ID a67b7f1ce99a2ec2\)"):
+            await login(http, "a@b.c", "pw")
 
 
 async def test_alert_when_favourite_gets_a_basket(ctx):
