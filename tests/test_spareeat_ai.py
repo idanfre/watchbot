@@ -30,12 +30,12 @@ NO_PLACE = {
 # Gemini's fields for "bakeries in Haifa up to 40 shekels"
 HAIFA_BAKERIES = {
     **NO_PLACE,
-    "near": {"name": "Haifa", "is_city": True, "lat": 32.794, "lon": 34.9896, "km": 5},
+    "near": {"said": "Haifa", "is_city": True, "lat": 32.794, "lon": 34.9896, "km": 5},
 }
 # ... and for "bakeries near Carmel Center": its real guess, 10 km off (near Atlit)
 CARMEL_BAKERIES = {
     **NO_PLACE,
-    "near": {"name": "מרכז הכרמל, חיפה", "is_city": False, "lat": 32.71, "lon": 34.99, "km": 2},
+    "near": {"said": "מרכז הכרמל", "is_city": False, "lat": 32.71, "lon": 34.99, "km": 2},
 }
 ROLADIN = {**NO_PLACE, "categories": [], "keywords": ["רולדין", "Roladin"]}
 
@@ -214,15 +214,52 @@ async def test_a_wrong_city_then_a_pin():
 async def test_a_neighbourhood_asks_for_a_pin_instead_of_trusting_gemini():
     w = watcher()
     async with gemini_says(answer("wish", wish=CARMEL_BAKERIES)) as http:
-        filters, reply = await w.text(http, {}, "bakeries near Carmel Center", [])
+        filters, reply = await w.text(http, {}, "מאפיות במרכז הכרמל", [])
     assert wishes_of(filters) == [] and reply.buttons is None
-    assert "To find <b>מרכז הכרמל, חיפה</b> exactly, send me a pin there" in reply.text
+    assert "To find <b>מרכז הכרמל</b> exactly, send me a pin there" in reply.text
 
     filters, reply = w.location(filters, *CARMEL_PIN)
     (wish,) = wishes_of(filters)
     assert (wish.near.lat, wish.near.lon) == CARMEL_PIN  # the pin, not Gemini's guess
-    assert wish.near.name == "מרכז הכרמל, חיפה" and wish.near.km == 2
+    assert wish.near.name == "מרכז הכרמל" and wish.near.km == 2
     assert w.matches(parse(SAMPLE)[1], filters)  # Meron, at Carmel Center
+
+
+async def test_a_place_name_not_in_the_message_is_not_shown():
+    """Gemini once wrote "Haifa" in Armenian letters: don't ask the user to confirm that."""
+    garbled = {**HAIFA_BAKERIES, "near": {**HAIFA_BAKERIES["near"], "said": "հյոա"}}
+    async with gemini_says(answer("wish", wish=garbled)) as http:
+        filters, reply = await watcher().text(http, {}, "מאפיות בחיפה", [])
+    assert "հյոա" not in reply.text and reply.buttons is None
+    assert "To find the place you mean exactly, send me a pin" in reply.text
+    filters, reply = watcher().location(filters, *CARMEL_PIN)
+    assert "within 5 km of your pin" in reply.text  # a city, so a city's radius
+
+
+async def test_a_hebrew_city_with_a_prefix_is_confirmed():
+    hebrew = {**HAIFA_BAKERIES, "near": {**HAIFA_BAKERIES["near"], "said": "חיפה"}}
+    async with gemini_says(answer("wish", wish=hebrew)) as http:
+        _, reply = await watcher().text(http, {}, "מאפיות בחיפה", [])
+    assert "<b>חיפה</b>?" in reply.text and reply.buttons
+
+
+async def test_a_short_word_inside_store_names_is_not_a_store():
+    """ "מה?" (what?) is inside 17 store names: it must reach Gemini, not become a store."""
+    requests = []
+    catalog = ["מהדרין", "קונדיטורית טיבי"]
+    async with gemini_says(answer("unclear", question="?"), requests=requests) as http:
+        filters, _ = await watcher().text(http, {}, "מה?", catalog)
+    assert filters == {} and len(requests) == 1
+    async with gemini_says(status=503) as http:  # Gemini down: still not a store
+        filters, reply = await watcher().text(http, {}, "מה?", catalog)
+    assert filters == {} and "couldn't understand" in reply.text
+
+
+async def test_part_of_a_word_is_not_a_known_store():
+    requests = []
+    async with gemini_says(answer("store", store="טיב"), requests=requests) as http:
+        await watcher().text(http, {}, "טיב", ["קונדיטורית טיבי"])
+    assert len(requests) == 1  # "טיב" is only part of "טיבי": ask Gemini
 
 
 async def test_no_place_asks_where_and_a_pin_answers():

@@ -13,6 +13,7 @@ import hashlib
 import html
 import json
 import logging
+import re
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -87,14 +88,15 @@ class SpareEatWatcher(Watcher):
         filters = without_pending(filters)  # a new message: forget a wish waiting for its place
         if not self.gemini_key or words[0].lower() in ("add", "remove", "list"):
             return self.command(filters, words, catalog)
-        if catalog and any(name_matches(c, text) for c in catalog):
+        if is_known_store(text, catalog):
             return self.command(filters, ["add", *words], catalog)  # a known store: no AI needed
 
         try:
             answer = await interpret(http, self.gemini_key, self.gemini_model, text)
         except GeminiError as exc:
             log.warning("gemini: %s", exc)
-            if len(words) <= 3:  # probably a store name SpareEat doesn't list right now
+            if len(words) <= 3 and len(clean_name(text)) >= MIN_STORE_NAME:
+                # probably a store name SpareEat doesn't list right now
                 return self.command(filters, ["add", *words], catalog)
             return filters, Reply(
                 "⚠️ I couldn't understand that right now. Try again in a minute, or send just "
@@ -128,8 +130,12 @@ class SpareEatWatcher(Watcher):
                 f"<i>{html.escape(text)} in Haifa</i>."
             )
 
-        name = str(near.get("name") or "").strip() or "that place"
-        if near.get("is_city") and (place := to_place(name, near["lat"], near["lon"], km)):
+        # The place in the user's own words. Gemini once answered with "Haifa" in Armenian letters,
+        # so only show words that are really in the message.
+        name = clean_name(str(near.get("said") or ""))
+        if name.casefold() not in text.casefold():
+            name = ""
+        if name and near.get("is_city") and (place := to_place(name, near["lat"], near["lon"], km)):
             pending = {"wish": dump([wish])[0], "place": place.model_dump(mode="json")}
             pid = wish_id(wish)
             return {**filters, "pending": pending}, Reply(
@@ -138,9 +144,10 @@ class SpareEatWatcher(Watcher):
             )
 
         # A neighbourhood or street: Gemini's coordinates can be kilometres off, so ask for a pin.
-        pending = {"wish": dump([wish])[0], "name": name, "km": km}
+        pending = {"wish": dump([wish])[0], "name": name or None, "km": km}
+        where = f"<b>{html.escape(name)}</b>" if name else "the place you mean"
         return {**filters, "pending": pending}, Reply(
-            f"📍 To find <b>{html.escape(name)}</b> exactly, send me a pin there ({PIN_HOWTO})."
+            f"📍 To find {where} exactly, send me a pin there ({PIN_HOWTO})."
         )
 
     def location(self, filters: dict, lat: float, lon: float) -> tuple[dict, Reply]:
@@ -358,6 +365,21 @@ def parse(body: dict) -> list[Item]:
                 )
             )
     return items
+
+
+MIN_STORE_NAME = 3  # shorter, and a store name matches too many stores ("מה" is in 17 of them)
+
+
+def is_known_store(text: str, catalog: list[str]) -> bool:
+    """Whether `text` is a whole word (or words) of a store's name, so Gemini isn't needed.
+
+    "טיבי" is ("קונדיטורית טיבי"); "מה?" isn't, though some store names contain "מה".
+    """
+    wanted = clean_name(text).casefold()
+    if len(wanted) < MIN_STORE_NAME:
+        return False
+    word = re.compile(rf"(?<!\w){re.escape(wanted)}(?!\w)")
+    return any(word.search(name.casefold()) for name in catalog)
 
 
 def clean_name(name: str) -> str:
