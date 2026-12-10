@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .app import run_once, set_webhook
 from .config import Settings
+from .watchers.base import LoginFailed
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -32,9 +33,15 @@ def main(argv: list[str] | None = None) -> None:
         asyncio.run(set_webhook(settings, args.url))
         print(f"✅ Telegram now sends messages to {args.url}")
         return
-    asyncio.run(
-        run_once(settings, args.state_dir, only=args.only, force=args.force, dry_run=args.dry_run)
-    )
+    try:
+        asyncio.run(
+            run_once(
+                settings, args.state_dir, only=args.only, force=args.force, dry_run=args.dry_run
+            )
+        )
+    except LoginFailed as exc:
+        # The traceback is logged already; exit 1 so the job shows as failed.
+        raise SystemExit(f"{type(exc).__name__}: {exc}") from None
 
 
 if __name__ == "__main__":

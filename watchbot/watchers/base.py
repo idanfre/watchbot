@@ -9,6 +9,10 @@ import httpx
 Buttons = list[list[tuple[str, str]]]
 
 
+class LoginFailed(Exception):
+    """A watcher couldn't log in to its source. The run finishes, then exits with an error."""
+
+
 @dataclass(frozen=True)
 class Reply:
     """A message to send back to a user: Telegram HTML, with optional inline buttons."""

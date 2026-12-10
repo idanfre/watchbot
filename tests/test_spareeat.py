@@ -7,6 +7,7 @@ import pytest
 
 from watchbot.config import Settings
 from watchbot.runner import run_watchers
+from watchbot.watchers.base import LoginFailed
 from watchbot.watchers.spareeat import SpareEatError, SpareEatWatcher, login, parse, short_id
 
 from .conftest import ADMIN
@@ -148,7 +149,16 @@ async def test_fetch_logs_in_and_sends_token():
 
 async def test_bad_login_raises():
     async with fake_api(login_body={"Token": None, "Message": "wrong password"}) as http:
-        with pytest.raises(SpareEatError, match="wrong password"):
+        with pytest.raises(LoginFailed, match="wrong password"):
+            await login(http, "a@b.c", "nope")
+
+
+async def test_wrong_password_says_so():
+    def rejected(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"Message": "Password or email not match"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(rejected)) as http:
+        with pytest.raises(LoginFailed, match=r"HTTP 400 \(Password or email not match\)"):
             await login(http, "a@b.c", "nope")
 
 
@@ -157,8 +167,15 @@ async def test_cloudflare_block_names_the_ray_id():
         return httpx.Response(403, headers={"cf-ray": "a67b7f1ce99a2ec2-TLV"}, text="<html>")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(blocked)) as http:
-        with pytest.raises(SpareEatError, match=r"blocked by Cloudflare \(Ray ID a67b7f1ce99a2ec2\)"):
+        with pytest.raises(LoginFailed, match=r"blocked by Cloudflare \(Ray ID a67b7f1ce99a2ec2\)"):
             await login(http, "a@b.c", "pw")
+
+
+async def test_failed_search_is_not_a_login_failure():
+    async with fake_api(search_body={"error": "busy"}) as http:
+        with pytest.raises(SpareEatError, match="unexpected response") as raised:
+            await watcher().fetch(http, {})
+    assert not isinstance(raised.value, LoginFailed)
 
 
 async def test_alert_when_favourite_gets_a_basket(ctx):
