@@ -6,7 +6,7 @@ A private Telegram bot that polls data sources on a schedule from GitHub Actions
 - **AI (optional):** Gemini turns such a message into a filter once, when it arrives. Checking baskets against it is plain code, so the scheduled job never calls Gemini. See [watchbot/watchers/spareeat_ai.py](watchbot/watchers/spareeat_ai.py).
 - **How it runs:** in two parts.
   - **Replies (instant):** Telegram sends each message to a serverless function on Vercel ([api/telegram.py](api/telegram.py)). It runs only when a message arrives, then saves `users.json` in a private repo.
-  - **Checks (every ~10 minutes):** a GitHub Actions job runs each watcher that's due, sends the alerts and saves `state.json` in the same private repo.
+  - **Checks (every 10 minutes):** cron on a free server runs [scripts/server-run.sh](scripts/server-run.sh). It runs each watcher that's due, sends the alerts and saves `state.json` in the same private repo. The GitHub Actions workflow does the same, but only when started by hand.
 - **State:** two files, each written by only one part, so they never overwrite each other's changes.
   - `users.json`: users, access requests and their stores. Written by the webhook.
   - `state.json`: alerts already sent, watcher status and store names. Written by the job.
@@ -37,6 +37,24 @@ uv run scripts/try_gemini.py "bakeries in Haifa under 30"       # see what Gemin
    4. Open `https://<project>.vercel.app/api/telegram` in a browser. It must show "watchbot webhook is running".
 8. **Connect Telegram to Vercel:** run `uv run python -m watchbot set-webhook https://<project>.vercel.app/api/telegram`.
 9. **First run:** push the code, then go to Actions → watchbot → Run workflow. Send `/start` to your bot. It replies at once.
+10. **Server for the checks (free):**
+    1. In Google Cloud (console.cloud.google.com, needs a card but stays free), go to Compute Engine → Create instance. Choose region `us-central1`, `us-west1` or `us-east1`, machine `e2-micro`, a standard persistent disk and Ubuntu. Only this setup is free.
+    2. Open SSH on the instance and run:
+       ```sh
+       sudo apt-get update && sudo apt-get install -y git
+       curl -LsSf https://astral.sh/uv/install.sh | sh
+       git clone https://github.com/<your GitHub user>/watchbot.git && cd watchbot
+       git clone https://x-access-token:<STATE_REPO_TOKEN>@github.com/<your GitHub user>/watchbot-state.git state
+       git -C state config user.name watchbot
+       git -C state config user.email watchbot@users.noreply.github.com
+       nano .env    # TELEGRAM_TOKEN, ADMIN_IDS, SPAREEAT_EMAIL, SPAREEAT_PASSWORD
+       ./scripts/server-run.sh && echo ok
+       ```
+    3. Run `crontab -e` and add this line. `flock` skips a run if the last one is still going:
+       ```
+       */10 * * * * PATH=$HOME/.local/bin:/usr/bin:/bin flock -n /tmp/watchbot.lock $HOME/watchbot/scripts/server-run.sh 2>&1 | logger -t watchbot
+       ```
+    4. Logs: `journalctl -t watchbot`. The server pulls new code on every run, so pushing to `main` deploys.
 
 ## Adding a watcher
 Subclass `Watcher` in `watchbot/watchers/`:
