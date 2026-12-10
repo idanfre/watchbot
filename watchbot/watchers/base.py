@@ -85,6 +85,11 @@ class Watcher(ABC):
         """
         return self.command(filters, text.split(), catalog)
 
+    def location(self, filters: dict, lat: float, lon: float) -> tuple[dict, Reply] | None:
+        """Handle a location pin the user sent (when `takes_text`). None: this watcher doesn't
+        use locations."""
+        return None
+
     def button(self, filters: dict, data: str, catalog: list[str]) -> tuple[dict, Reply]:
         """Handle a press on a button this watcher sent, whose callback data was `<name>:<data>`.
 

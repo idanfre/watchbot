@@ -46,6 +46,15 @@ async def on_message(ctx: Context, msg: dict) -> None:
     if parts and not cmd.startswith("/") and (watcher := text_watcher(ctx)):
         await cmd_text(ctx, uid, watcher, " ".join(parts))  # e.g. a store name or a wish
         return
+    if (pin := msg.get("location")) and (watcher := text_watcher(ctx)):
+        subs = ctx.state.subscriptions.setdefault(uid, {})
+        result = watcher.location(
+            dict(subs.get(watcher.name, {})), pin["latitude"], pin["longitude"]
+        )
+        if result is not None:
+            subs[watcher.name], reply = result
+            await ctx.tg.send_message(uid, reply.text, reply.buttons)
+            return
     handler = USER_COMMANDS.get(cmd) or ADMIN_COMMANDS.get(cmd) or cmd_help
     await handler(ctx, uid, args)
 
