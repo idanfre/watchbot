@@ -75,6 +75,16 @@ class Watcher(ABC):
         """
         return filters, Reply(f"<b>{self.name}</b> has no settings. You're subscribed.")
 
+    async def text(
+        self, http: httpx.AsyncClient, filters: dict, text: str, catalog: list[str]
+    ) -> tuple[dict, Reply]:
+        """Handle words a user sent: a plain message (when `takes_text`) or `/<name> words`.
+
+        Async so a watcher can look something up first (e.g. ask Gemini what the words mean).
+        Must not raise for a passing problem: reply with it instead. Default: `command()`.
+        """
+        return self.command(filters, text.split(), catalog)
+
     def button(self, filters: dict, data: str, catalog: list[str]) -> tuple[dict, Reply]:
         """Handle a press on a button this watcher sent, whose callback data was `<name>:<data>`.
 

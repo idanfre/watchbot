@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     spareeat_email: str = ""
     spareeat_password: str = ""
 
+    # Gemini (free key from aistudio.google.com). Lets users describe what they want in their own
+    # words. Only the webhook needs it: the scheduled job never calls Gemini.
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
+
     # Webhook (instant replies). WEBHOOK_SECRET: any long random string, also given to Telegram.
     webhook_secret: str = ""
     # Private repo with users.json and state.json ("owner/watchbot-state"), and a token that can
